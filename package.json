@@ -6,10 +6,10 @@
   "scripts": {
     "start": "node server.js",
     "check": "node tests/syntax_check.js",
-    "test": "node tests/syntax_check.js && node tests/regression.test.js",
+    "test": "node tests/syntax_check.js && node tests/security_reliability.test.js && node tests/regression.test.js",
+    "test:security": "node tests/security_reliability.test.js",
     "test:mutation": "node tests/mutation_check.js",
-    "smoke": "node analysis/smoke_check.js",
-    "verify": "node tests/syntax_check.js && node tests/regression.test.js && node tests/mutation_check.js && node analysis/smoke_check.js"
+    "verify": "node tests/syntax_check.js && node tests/security_reliability.test.js && node tests/regression.test.js && node tests/mutation_check.js"
   },
   "dependencies": {
     "ws": "^8.21.3"

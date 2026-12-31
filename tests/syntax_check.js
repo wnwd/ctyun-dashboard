@@ -14,9 +14,14 @@ const ROOT = path.resolve(__dirname, '..');
 
 const FILES = [
   'server.js',
+  'app/auth_manager.js',
+  'app/ctyun_encryption.js',
   'app/persist_log.js',
   'app/tasks/native_tasks.js',
   'app/tasks/scheduler.js',
+  'app/ydpc/soho_client.js',
+  'app/ydpc/cag_client.js',
+  'app/ydpc/mqtt_client.js',
   'app/ydpc/ydpc_client.js',
   'app/ydpc/product_route.js',
   'app/ydpc/cag_boot.js',
@@ -26,6 +31,18 @@ const FILES = [
   'app/ecloud/ecloud_engine.js',
   'app/ecloud/ecloud_client.js',
   'app/static/app.js',
+];
+
+const PY_FILES = [
+  'app/ecloud_engine/config.py',
+  'app/ecloud_engine/desktop_list.py',
+  'app/ecloud_engine/desktop_session.py',
+  'app/ecloud_engine/device.py',
+  'app/ecloud_engine/ecloud_client.py',
+  'app/ecloud_engine/keepalive.py',
+  'app/ecloud_engine/login.py',
+  'app/ecloud_engine/login_rate_limit.py',
+  'app/ecloud_engine/sidecar.py',
 ];
 
 let failed = 0;
@@ -59,9 +76,28 @@ for (const f of FILES) {
   }
 }
 
+// 若本机存在 python3，同步校验移动公众侧车所有 .py 文件语法
+const pyBin = process.env.ECLOUD_PYTHON || 'python3';
+const pyProbe = spawnSync(pyBin, ['--version'], { encoding: 'utf8' });
+let pyChecked = 0;
+if (pyProbe.status === 0) {
+  for (const pf of PY_FILES) {
+    const abs = path.join(ROOT, pf);
+    const r = spawnSync(pyBin, ['-m', 'py_compile', abs], { encoding: 'utf8' });
+    if (r.status === 0) {
+      pyChecked++;
+      console.log(`  ok    ${pf}`);
+    } else {
+      failed++;
+      console.error(`  FAIL  ${pf}`);
+      console.error((r.stderr || r.stdout || '').trim());
+    }
+  }
+}
+
 if (failed > 0) {
   console.error(`\n语法检查未通过：${failed} 个文件存在语法错误。`);
   process.exit(1);
 }
 
-console.log(`\n语法检查通过：${FILES.length} 个文件全部正常。`);
+console.log(`\n语法检查通过：${FILES.length} 个 JS 文件${pyChecked ? ` + ${pyChecked} 个 Python 文件` : ''}全部正常。`);

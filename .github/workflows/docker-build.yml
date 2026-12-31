@@ -6,10 +6,53 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 与 Dockerfile 保持一致，使用 Node 22 + Python 3.12
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Set up Python (sidecar runtime)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'app/ecloud_engine/requirements.txt'
+
+      - name: Install sidecar dependencies
+        run: pip install -r app/ecloud_engine/requirements.txt
+
+      - name: Syntax check (JS + Python)
+        run: node tests/syntax_check.js
+
+      - name: Security & reliability unit tests
+        run: node tests/security_reliability.test.js
+
+      - name: Regression invariants
+        run: node tests/regression.test.js
+
   build-and-push:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -18,29 +61,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      # 质量闸门：语法检查 + 结构性回归测试。任一失败即终止，绝不构建/推送坏镜像。
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      # 移动公众协议侧车的运行时依赖：回归测试里有一批**真实拉起侧车**的断言，
-      # 缺了这些包（曾经的 ModuleNotFoundError: No module named 'Crypto'）会让侧车级
-      # 断言退化成"只验证未就绪"，闸门形同虚设 —— 与 Dockerfile 保持一致装齐。
-      - name: Set up Python (sidecar runtime)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install sidecar dependencies
-        run: pip install -r app/ecloud_engine/requirements.txt
-
-      - name: Syntax check (node --check)
-        run: node tests/syntax_check.js
-
-      - name: Regression invariants
-        run: node tests/regression.test.js
 
       - name: Set up QEMU (for multi-arch)
         uses: docker/setup-qemu-action@v3
@@ -56,7 +76,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 2. 登录 Docker Hub (明确绑定账号 learycn，支持 LEARYCN / DOCKERHUB_TOKEN 等 Secret)
+      # 2. 登录 Docker Hub (默认 learycn，支持通过 DOCKERHUB_USERNAME 覆盖)
       - name: Log in to Docker Hub
         id: dockerhub-login
         continue-on-error: true
@@ -69,27 +89,29 @@ jobs:
           username: ${{ env.DOCKER_USER }}
           password: ${{ env.DOCKER_PASS }}
 
-      # 3. 动态配置镜像目标列表 (推送至 learycn/ctyun-dashboard 与 ghcr.io/muyicn/ctyun-dashboard)
+      # 3. 动态配置镜像目标列表
       - name: Determine Docker images
         id: image-targets
+        env:
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME || 'learycn' }}
         run: |
           IMAGES="ghcr.io/${{ github.repository }}"
           if [ "${{ steps.dockerhub-login.outcome }}" = "success" ]; then
             IMAGES="${IMAGES}
-          learycn/ctyun-dashboard"
+          ${DOCKER_USER}/ctyun-dashboard"
           fi
           echo "images<<EOF" >> $GITHUB_OUTPUT
           echo "$IMAGES" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
-      # 4. 提取镜像元数据与多架构标签
+      # 4. 提取镜像元数据与多架构标签（仅默认分支或正式 semver 才更新 :latest）
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.image-targets.outputs.images }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
             type=semver,pattern={{version}}
 

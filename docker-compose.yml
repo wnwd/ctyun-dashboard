@@ -1,23 +1,36 @@
-version: '3.8'
-
 services:
   ctyun-dashboard:
     build: .
     image: ctyun-dashboard:latest
     container_name: ctyun-dashboard
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "8571:8571"
     environment:
       - TZ=Asia/Shanghai
       - PORT=8571
       - CTYUN_DATA_DIR=/app/data
+      # 建议首次部署时通过环境变量设置强初始管理员密码：
+      # - CTYUN_ADMIN_PASSWORD=your-strong-password
     volumes:
       - ./data:/app/data
       # 📡 移动公众（公众版）：镜像已内置公开签名常量，默认开箱即用，无需任何额外配置。
       #    只有需要覆盖时（平台轮换 Key / 自定义凭据）才放文件，优先级：环境变量 > 覆盖文件 > 内置：
       #    - ./data/ecloud_credentials.json       → 容器内 /app/data/ecloud_credentials.json
       #    字段形状见 app/ecloud_engine/credentials.example.json。
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8571/api/status').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     deploy:
       resources:
         limits:

@@ -14,11 +14,11 @@
 
 ## 🌟 核心功能与技术特性
 
-### 1. ☁️ 天翼云 / 移动云 双平台全量融合
+### 1. ☁️ 天翼云 / 移动爱家 / 移动公众 三平台全量融合
 - **天翼云电脑（CtYun）**：WebSocket 长连接 + REDQ RSA-OAEP 挑战应答 + Type 118 身份信令 + Type 112 会话认领 + Type 7 心跳，全协议纯原生实现；
-- **移动云电脑（YDPc）**：SOHO REST API（HMAC-SHA256 签名 + RSA 分段加密）+ ZTEC CAG TCP 三阶段握手保活 + 官方 MQTT 3.1.1 over TLS 长连接，**以原生 Node.js 完整实现，零 Python 依赖**；
-- **主子账号体系**：移动云支持和家亲主账号与独立子账号，自动识别限时套餐（20 小时/月包）与永久时长，套餐耗尽智能熔断；
-- **双云统一配额**：多用户配额体系下，天翼云与移动云账号统一计入配额管理。
+- **移动爱家云电脑（YDPc）**：SOHO REST API（HMAC-SHA256 签名 + RSA 分段加密）+ ZTE CAG TCP/TLS 数据面与深信服 SCG CEM 控制面/数据面 + 官方 MQTT 3.1.1 over TLS 长连接，**以原生 Node.js 完整实现，零 Python 依赖**；
+- **移动公众云电脑（ECloud）**：独立 Python 协议侧车（JSON-Lines IPC）+ L1/L2 分层探针 + 官方 `operate` 开机/关机/重启通道 + 自动开机守护；
+- **主子账号与统一配额**：移动爱家支持和家亲主账号与独立子账号，自动识别限时套餐与永久时长，套餐耗尽智能熔断；多用户配额体系下三平台账号统一计入配额管理。
 
 ### 2. 📱 手机 App 扫码一键登录 + 凭据安全托管
 - **极速免密扫码**：直接通过手机「天翼云电脑 App」或「天翼账号」扫一扫授权登录，**免输图形验证码与短信**，扫码时可同时备注账号名；
@@ -37,7 +37,7 @@
 
 ### 5. 🖥️ 一键直达远程桌面与电源智能管理
 - **Web 远程桌面免密直通**：点击「🚀 打开」在独立窗口直达云电脑桌面，1:1 自适应本机分辨率，鼠标键盘精准无偏移；
-- **电源指令全覆盖**：天翼云 开机 / 唤醒 / 关机 / 重启直发官方协议（operationType 1/18/2/3）；移动云仅保留官方 SOHO 的**关机 / 重启**（开机能力已于 2026-09-22 移除）；
+- **电源指令全覆盖**：天翼云支持开机 / 唤醒 / 关机 / 重启（operationType 1/18/2/3）；移动爱家支持官方 SOHO 关机 / 重启及 ZTE CAG / 深信服 SCG CEM 开机通道；移动公众支持平台官方 `available` / `shutdown` / `restart` 电源操作；
 - **设备硬件规格展示**：双云统一显示设备 ID 与核心规格（几核几G），按官方套餐版本智能映射。
 
 ### 6. 🎯 官方任务自动化与智能兑换
@@ -157,7 +157,9 @@ cd ctyun-dashboard
 docker compose up -d --build
 
 # 或者使用 Node.js 直接运行 (Node.js >= 18)
-npm install --omit=dev
+npm ci --omit=dev
+# 若需启用「移动公众」平台，还需安装侧车 Python 依赖 (Python 3.10+)：
+pip install -r app/ecloud_engine/requirements.txt
 node server.js
 ```
 
@@ -167,8 +169,7 @@ node server.js
 
 - **访问地址**：`http://你的服务器IP:8571`
 - **默认管理员账号**：`admin`
-- **默认初始密码**：`admin123`
-*(首次登录后，请立即在右上角头像菜单中修改密码)*
+- **默认初始密码**：`admin123`（强烈建议首次部署通过环境变量 `CTYUN_ADMIN_PASSWORD` 指定强密码，或在首次登录后立即在右上角头像菜单中修改密码）
 
 ---
 
@@ -176,18 +177,27 @@ node server.js
 
 ```
 ctyun-dashboard/
-├── server.js                 # 核心 HTTP/SSE 服务、双云驱动整合、API 路由
+├── server.js                      # 核心 HTTP/SSE 服务、三平台整合、API 路由
 ├── app/
-│   ├── auth_manager.js       # 多用户会话、密码哈希、个人通知偏好
-│   ├── ctyun_encryption.js   # 天翼云 REDQ RSA-OAEP 加解密核心
-│   ├── ydpc/                 # 移动云电脑原生驱动 (零 Python 依赖)
-│   │   ├── soho_client.js    #   SOHO REST 签名/加密/登录/心跳、官方关机/重启
-│   │   ├── cag_client.js     #   ZTEC CAG TCP 三阶段握手
-│   │   ├── mqtt_client.js    #   官方 MQTT 3.1.1 over TLS 长连接
-│   │   └── ydpc_client.js    #   保活守护看门狗与生命周期管理
-│   ├── tasks/                # 官方任务自动化 (签到/AI对话/挂机/兑换/调度)
-│   └── static/               # 前端控制台 (原生 HTML/CSS/JS，无构建步骤)
-├── data/                     # 运行时数据目录 (配置加密落盘，建议挂载持久化)
+│   ├── auth_manager.js            # 多用户会话（scrypt + 30 天持久化 + 登录限流）
+│   ├── ctyun_encryption.js        # 天翼云 REDQ RSA-OAEP 加解密核心
+│   ├── persist_log.js             # 按日滚动 JSONL 日志持久化与启动回灌
+│   ├── ydpc/                      # 移动爱家原生驱动 (零 Python 依赖)
+│   │   ├── soho_client.js         #   SOHO REST 签名/加密/登录/心跳、关机/重启
+│   │   ├── cag_client.js          #   ZTEC CAG TCP 三阶段握手
+│   │   ├── cag_boot.js            #   ZTE CAG HTTPS 开机通道
+│   │   ├── zte_cag_raw.js         #   IPv6 Raw ZTEC 数据面隧道
+│   │   ├── zte_cag_tls.js         #   IPv4 TLS SPICE 数据面隧道
+│   │   ├── scg_keepalive.js       #   深信服 SCG CEM 控制面与数据面保活/开机
+│   │   ├── product_route.js       #   底座与内外网路由分类闸门
+│   │   ├── mqtt_client.js         #   官方 MQTT 3.1.1 over TLS 长连接
+│   │   └── ydpc_client.js         #   多机看门狗与生命周期管理
+│   ├── ecloud/                    # 移动公众 Node 桥接层与保活看门狗
+│   ├── ecloud_engine/             # 移动公众 Python 协议侧车 (JSON-Lines IPC)
+│   ├── tasks/                     # 天翼云官方任务自动化 (签到/AI对话/挂机/兑换/调度)
+│   └── static/                    # 前端控制台 (原生 HTML/CSS/JS，无构建步骤)
+├── tests/                         # 语法检查、安全/可靠性单测、回归与变异测试门禁
+├── data/                          # 运行时数据目录 (配置加密落盘，建议挂载持久化)
 ├── Dockerfile
 └── docker-compose.yml
 ```
@@ -197,9 +207,9 @@ ctyun-dashboard/
 
 ## 🔒 安全规范
 
-1. **工业级加密**：所有云电脑账号密码及重要凭据均采用 AES-256-GCM 加密落盘；
-2. **多租户权限隔离**：未登录访客完全阻断；普通用户仅能查看与操作自己名下的云电脑与日志；全局系统设置仅管理员可访问；
-3. **SSRF 防御**：Webhook 推送严格校验目标地址，自动拦截本地回环与私有网段。
+1. **强密码与工业级加密**：控制台用户密码采用每用户独立随机盐 `scrypt` 哈希（自动平滑迁移历史哈希），云账号密码采用 AES-256-GCM 加密落盘，配置文件权限收敛至 `0600`；API 响应不返回明文云账号密码；
+2. **多租户权限与会话隔离**：所有管理/代理接口严格鉴权；日志按生成时绑定的不可变 `ownerId` 隔离；支持 `HttpOnly; SameSite=Lax` Cookie + 同源 CSRF 校验与登录失败限流；
+3. **SSRF 纵深防御**：Webhook 推送严格校验 IPv4/IPv6（含方括号与 IPv4-mapped IPv6）、DNS 解析目标地址与禁止 HTTP 重定向跳转。
 
 ---
 
