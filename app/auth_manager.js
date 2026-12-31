@@ -1,14 +1,9 @@
 const crypto = require('crypto');
 
-const LEGACY_SALT = 'ctyun_salt_2026';
 const USERNAME_PATTERN = /^[\u4e00-\u9fa5A-Za-z0-9_.-]{2,32}$/;
 const LOGIN_FAIL_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_FAIL_MAX = 10;
 const MAX_SESSIONS_PER_USER = 20;
-
-function legacySha256(password, salt = LEGACY_SALT) {
-  return crypto.createHash('sha256').update(String(password) + salt).digest('hex');
-}
 
 function hashPassword(password, salt) {
   const pwd = String(password || '');
@@ -33,20 +28,14 @@ function timingSafeHexEqual(aHex, bHex) {
 }
 
 function verifyPassword(password, storedHash) {
-  if (typeof password !== 'string' || typeof storedHash !== 'string' || !storedHash) {
+  if (typeof password !== 'string' || typeof storedHash !== 'string' || !storedHash.startsWith('scrypt$')) {
     return { ok: false, needsUpgrade: false };
   }
-  if (storedHash.startsWith('scrypt$')) {
-    const parts = storedHash.split('$');
-    if (parts.length !== 3) return { ok: false, needsUpgrade: false };
-    const [, saltHex, expectedHex] = parts;
-    const actualHex = crypto.scryptSync(password, saltHex, 32).toString('hex');
-    return { ok: timingSafeHexEqual(actualHex, expectedHex), needsUpgrade: false };
-  }
-  // 兼容历史单轮 SHA-256 哈希，命中后在登录流程中自动平滑升级为 scrypt
-  const legacyHex = legacySha256(password);
-  const ok = timingSafeHexEqual(legacyHex, storedHash);
-  return { ok, needsUpgrade: ok };
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return { ok: false, needsUpgrade: false };
+  const [, saltHex, expectedHex] = parts;
+  const actualHex = crypto.scryptSync(password, saltHex, 32).toString('hex');
+  return { ok: timingSafeHexEqual(actualHex, expectedHex), needsUpgrade: false };
 }
 
 class AuthManager {
@@ -261,9 +250,16 @@ class AuthManager {
     const hasAnyAdmin = cfg.users.some(u => u.role === 'admin');
     if (hasAnyAdmin) return;
 
-    const initialPwd = (process.env.CTYUN_ADMIN_PASSWORD || '').trim() || 'admin123';
-    if (initialPwd === 'admin123') {
-      console.warn('⚠️ [安全提示] 正在使用默认管理员初始密码 admin123，请首次登录后立即修改，或通过环境变量 CTYUN_ADMIN_PASSWORD 指定强密码！');
+    const envPwd = (process.env.CTYUN_ADMIN_PASSWORD || '').trim();
+    const initialPwd = envPwd || crypto.randomBytes(12).toString('base64url');
+    this.generatedAdminPassword = envPwd ? null : initialPwd;
+    if (!envPwd) {
+      console.log('===========================================================');
+      console.log('🔐 [首次初始化] 已自动生成高强度随机管理员初始密码（仅本次输出）：');
+      console.log('   管理员账号: admin');
+      console.log(`   初始密码:   ${initialPwd}`);
+      console.log('   （亦可通过环境变量 CTYUN_ADMIN_PASSWORD 预先指定初始密码）');
+      console.log('===========================================================');
     }
 
     const admin = {

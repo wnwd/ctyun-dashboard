@@ -64,6 +64,8 @@ const { SohoClient } = require(path.join(ROOT, 'app/ydpc/soho_client.js'));
 const { YdpcClient } = require(path.join(ROOT, 'app/ydpc/ydpc_client.js'));
 const { redactForLog } = require(path.join(ROOT, 'app/ydpc/cag_boot.js'));
 const { CagMuxLink } = require(path.join(ROOT, 'app/ydpc/zte_cag_tls.js'));
+const { buildQrMatrix, generateQrSvg, generateQrDataUrl } = require(path.join(ROOT, 'app/server/qr_svg.js'));
+const { createCryptoStore } = require(path.join(ROOT, 'app/server/storage.js'));
 
 console.log('\n组 A · SSRF 防护与 Webhook 校验');
 test('IPv6 方括号地址与 IPv4-mapped IPv6 必须全部拦截', () => {
@@ -127,7 +129,7 @@ test('escapeHtmlServer 与 safeJsonForScript 防 HTML/script 注入', () => {
 });
 
 console.log('\n组 C · AuthManager 安全加固（scrypt、用户名校验、改密吊销、限流）');
-test('scrypt 随机盐哈希 + 兼容历史 SHA-256 并在登录时平滑升级', () => {
+test('scrypt 随机盐哈希、拒绝旧单轮 SHA-256，且首次未设环境变量时生成随机强管理员密码', () => {
   const h1 = hashPassword('MyPass123');
   const h2 = hashPassword('MyPass123');
   assert.ok(h1.startsWith('scrypt$'), '新哈希必须采用 scrypt');
@@ -135,16 +137,48 @@ test('scrypt 随机盐哈希 + 兼容历史 SHA-256 并在登录时平滑升级'
   assert.strictEqual(verifyPassword('MyPass123', h1).ok, true);
   assert.strictEqual(verifyPassword('WrongPass', h1).ok, false);
 
-  // 历史 SHA-256 哈希登录应成功并自动升级为 scrypt
   const legacyHash = crypto.createHash('sha256').update('OldPass123' + 'ctyun_salt_2026').digest('hex');
-  const cfg = {
-    config: { users: [{ id: 'u_admin', username: 'admin', passwordHash: legacyHash, role: 'admin', maxQuota: 999 }], settings: { allowRegistration: true }, accounts: [] },
-    saveConfig: () => {}
-  };
-  const am = new AuthManager(cfg);
-  const res = am.login('admin', 'OldPass123', false);
-  assert.strictEqual(res.success, true);
-  assert.ok(cfg.config.users[0].passwordHash.startsWith('scrypt$'), '历史 SHA-256 哈希登录后必须自动升级为 scrypt');
+  assert.strictEqual(verifyPassword('OldPass123', legacyHash).ok, false, '已移除旧单轮 SHA-256 弱哈希回退');
+
+  // 未设置 CTYUN_ADMIN_PASSWORD 时必须生成随机高强度密码（绝不用 admin123）
+  const savedEnv = process.env.CTYUN_ADMIN_PASSWORD;
+  delete process.env.CTYUN_ADMIN_PASSWORD;
+  try {
+    const freshCfg = { config: { users: [], settings: {}, accounts: [] }, saveConfig: () => {} };
+    const freshAm = new AuthManager(freshCfg);
+    assert.ok(freshAm.generatedAdminPassword && freshAm.generatedAdminPassword.length >= 16);
+    assert.notStrictEqual(freshAm.generatedAdminPassword, 'admin123');
+    assert.strictEqual(freshAm.login('admin', 'admin123', false).success, false, '禁止默认弱密码 admin123');
+    assert.strictEqual(freshAm.login('admin', freshAm.generatedAdminPassword, false).success, true);
+  } finally {
+    if (savedEnv !== undefined) process.env.CTYUN_ADMIN_PASSWORD = savedEnv;
+  }
+});
+
+test('本地纯 JS QR SVG 生成器与前端无第三方二维码外发 + CTYUN_MASTER_KEY 格式校验', () => {
+  const sampleUrl = 'https://pc.ctyun.cn/login/qr?qrCodeId=' + 'a'.repeat(110);
+  const mat = buildQrMatrix(sampleUrl);
+  assert.ok(mat.version >= 1 && mat.version <= 14);
+  assert.strictEqual(mat.matrix[0][0], 1);
+  assert.strictEqual(mat.matrix[mat.size - 8][8], 1);
+  const svg = generateQrSvg(sampleUrl);
+  assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'));
+  assert.ok(generateQrDataUrl(sampleUrl).startsWith('data:image/svg+xml;base64,'));
+
+  const appJs = fs.readFileSync(path.join(ROOT, 'app/static/app.js'), 'utf8');
+  assert.ok(!appJs.includes('api.qrserver.com'), '前端不得再把实时登录 qrUrl 外发至 api.qrserver.com');
+
+  const serverJs = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  assert.ok(!/parsedUrl\.searchParams\.get\('token'\)/.test(serverJs), 'getSessionFromReq 不得再接受 URL ?token= 鉴权');
+
+  const prevKey = process.env.CTYUN_MASTER_KEY;
+  process.env.CTYUN_MASTER_KEY = 'invalid_short_key';
+  try {
+    assert.throws(() => createCryptoStore({ dataDir: TMP_DATA }), /CTYUN_MASTER_KEY/);
+  } finally {
+    if (prevKey === undefined) delete process.env.CTYUN_MASTER_KEY;
+    else process.env.CTYUN_MASTER_KEY = prevKey;
+  }
 });
 
 test('注册拦截 XSS 用户名、支持 remember 持久会话、改密吊销其它会话、配额支持 0、防爆破限流', () => {

@@ -169,7 +169,8 @@ node server.js
 
 - **访问地址**：`http://你的服务器IP:8571`
 - **默认管理员账号**：`admin`
-- **默认初始密码**：`admin123`（强烈建议首次部署通过环境变量 `CTYUN_ADMIN_PASSWORD` 指定强密码，或在首次登录后立即在右上角头像菜单中修改密码）
+- **初始管理员密码**：首次启动自动生成高强度 16 位随机密码并打印在控制台日志中（`docker logs ctyun-dashboard` 查看）；亦可在部署前通过环境变量 `CTYUN_ADMIN_PASSWORD` 显式指定。
+- **容器权限说明**：镜像以非 `root` 用户 `node`（UID/GID `1000:1000`）运行，宿主机挂载 `./data` 目录前请确保其对 UID `1000` 可写（如 `chown -R 1000:1000 ./data`）。
 
 ---
 
@@ -177,8 +178,14 @@ node server.js
 
 ```
 ctyun-dashboard/
-├── server.js                      # 核心 HTTP/SSE 服务、三平台整合、API 路由
+├── server.js                      # HTTP/SSE 路由入口、日志流折叠与三平台调度编排
 ├── app/
+│   ├── server/                    # 后端核心拆分模块
+│   │   ├── ctyun_client.js        #   天翼云原生协议保活与任务客户端
+│   │   ├── security.js            #   SSRF 防护、XSS 转义、凭据脱敏与 Cookie/CSRF 工具
+│   │   ├── storage.js             #   AES-256-GCM 密钥/配置原子持久层（支持 CTYUN_MASTER_KEY）
+│   │   ├── notifier.js            #   8 渠道 Webhook 推送引擎
+│   │   └── qr_svg.js              #   纯原生零依赖 ISO/IEC 18004 本地二维码 SVG 编码器
 │   ├── auth_manager.js            # 多用户会话（scrypt + 30 天持久化 + 登录限流）
 │   ├── ctyun_encryption.js        # 天翼云 REDQ RSA-OAEP 加解密核心
 │   ├── persist_log.js             # 按日滚动 JSONL 日志持久化与启动回灌
@@ -207,8 +214,8 @@ ctyun-dashboard/
 
 ## 🔒 安全规范
 
-1. **强密码与工业级加密**：控制台用户密码采用每用户独立随机盐 `scrypt` 哈希（自动平滑迁移历史哈希），云账号密码采用 AES-256-GCM 加密落盘，配置文件权限收敛至 `0600`；API 响应不返回明文云账号密码；
-2. **多租户权限与会话隔离**：所有管理/代理接口严格鉴权；日志按生成时绑定的不可变 `ownerId` 隔离；支持 `HttpOnly; SameSite=Lax` Cookie + 同源 CSRF 校验与登录失败限流；
+1. **强密码与工业级加密**：首次部署自动生成随机强管理员密码（支持 `CTYUN_ADMIN_PASSWORD`），用户密码采用每用户独立随机盐 `scrypt` 哈希；云账号密码采用 AES-256-GCM 加密落盘（支持 `CTYUN_MASTER_KEY` 外置主密钥），配置文件权限收敛至 `0600`；API 响应不返回明文云账号密码；扫码登录二维码由服务端纯本地 SVG 生成，不外发第三方；
+2. **多租户权限、非 root 容器与会话隔离**：Docker 容器以非 `root` `node` 用户运行并 `cap_drop: ALL`；所有管理/代理接口严格鉴权；彻底废弃 URL `?token=` 传参，仅接受 `Authorization: Bearer` 与 `HttpOnly; SameSite=Lax` Cookie（附同源 CSRF 校验）；日志按不可变 `ownerId` 隔离；改密强制校验当前密码并吊销其它设备会话；
 3. **SSRF 纵深防御**：Webhook 推送严格校验 IPv4/IPv6（含方括号与 IPv4-mapped IPv6）、DNS 解析目标地址与禁止 HTTP 重定向跳转。
 
 ---

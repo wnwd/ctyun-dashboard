@@ -44,14 +44,18 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone &
     apt-get purge -y --auto-remove python3-pip && \
     rm -rf /tmp/ecloud_requirements.txt /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache
 
-# 从构建阶段拷贝极速轻量 node_modules
+# 从构建阶段拷贝极速轻量 node_modules 并以非 root 用户 node (UID 1000) 运行
 COPY --from=builder /app/node_modules ./node_modules
 COPY package.json ./
 COPY app ./app
 COPY server.js ./
 
-# 侧车源码不携带任何 Python 字节码缓存，保持镜像干净
-RUN find /app/app/ecloud_engine -name '__pycache__' -type d -prune -exec rm -rf {} + || true
+# 侧车源码不携带任何 Python 字节码缓存，预建 data 目录并移交归属权给 node 用户
+RUN find /app/app/ecloud_engine -name '__pycache__' -type d -prune -exec rm -rf {} + || true && \
+    mkdir -p /app/data/devices /app/data/logs && \
+    chown -R node:node /app
+
+USER node
 
 EXPOSE 8571
 
