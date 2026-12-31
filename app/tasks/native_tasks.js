@@ -215,11 +215,16 @@ async function executeNativeAiChat(client, acc, onLog = console.log) {
   }
   const ticket = ticketRes.data.ticket;
 
-  // 3. 生成 16 字节随机密钥并使用 RSA-PKCS1 加密
+  // 3. 生成 16 字节密码学安全随机密钥并使用 RSA-PKCS1 加密
   onLog('AIChat', `RSA-PKCS1 加密生成客户端鉴权凭据，换取对话会话密钥 (SessionKey)...`, 'info');
   const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  let clientKey = '';
-  for (let i = 0; i < 16; i++) clientKey += chars[Math.floor(Math.random() * chars.length)];
+  const randAlnum = (len) => {
+    const buf = crypto.randomBytes(len);
+    let out = '';
+    for (let i = 0; i < len; i++) out += chars[buf[i] % chars.length];
+    return out;
+  };
+  const clientKey = randAlnum(16);
   const pem = `-----BEGIN PUBLIC KEY-----\n${ssopk}\n-----END PUBLIC KEY-----`;
   const encClientKey = crypto.publicEncrypt({ key: pem, padding: crypto.constants.RSA_PKCS1_PADDING }, Buffer.from(clientKey, 'utf8')).toString('hex');
 
@@ -280,8 +285,7 @@ async function executeNativeAiChat(client, acc, onLog = console.log) {
   const bodyJsonStr = JSON.stringify(chatBody);
   const dataMd5 = md5(bodyJsonStr);
   const ts = Date.now().toString();
-  let rnd = '';
-  for (let i = 0; i < 8; i++) rnd += chars[Math.floor(Math.random() * chars.length)];
+  const rnd = randAlnum(8);
   const rawSign = `${dataMd5}&${sk}&${ts}&${rnd}`;
   const webSign = sha256(rawSign);
   const traceId = crypto.randomUUID();
@@ -312,15 +316,16 @@ async function executeNativeAiChat(client, acc, onLog = console.log) {
   }
 
   const resText = await chatRes.text();
+  let chatJson;
   try {
-    const chatJson = JSON.parse(resText);
-    if (chatJson.code && chatJson.code !== 0 && chatJson.code !== 200) {
-      throw new Error(`AI 对话业务返回错误: ${chatJson.message || chatJson.msg || resText}`);
-    }
+    chatJson = JSON.parse(resText);
   } catch (e) {
-    if (e.message && e.message.startsWith('AI 对话业务返回错误')) throw e;
+    throw new Error(`AI 对话返回非 JSON 响应（可能已跳回登录页）: ${resText.slice(0, 120)}`);
   }
-  onLog('AIChat', `✅ AI 对话成功完成！已获取今日 100 积分！(全流程耗时 ${Math.round((Date.now() - flowStartedAt) / 1000)}s)`, 'success');
+  if (chatJson && chatJson.code && chatJson.code !== 0 && chatJson.code !== 200) {
+    throw new Error(`AI 对话业务返回错误: ${chatJson.message || chatJson.msg || resText}`);
+  }
+  onLog('AIChat', `✅ AI 对话接口响应正常，正在刷新官方任务中心确认进度...(全流程耗时 ${Math.round((Date.now() - flowStartedAt) / 1000)}s)`, 'success');
   
   await client.refreshOfficialTasks();
   return { success: true, message: 'AI 对话成功完成，积分已刷新' };
@@ -361,7 +366,11 @@ async function executeNativeSign(client, acc, onLog = console.log) {
       return { success: true, isCompleted: false, pendingVerify: true, message: '官方状态不可读，本次暂不认领' };
     }
 
-    // 2. 状态避让与互斥检查：如果当前正在执行 1 小时挂机任务，挂机会话本身即发送 112/104 桌面认领，直接复用
+    // 2. 状态避让与互斥检查：打卡重入保护 & 挂机复用
+    if (client._signSessionActive) {
+      onLog('Sign', `[${accName}] 登录打卡认领会话已在执行中，跳过重复并发调用。`, 'info');
+      return { success: true, isCompleted: false, message: '打卡认领会话已在执行中' };
+    }
     if (client.isTaskHanging) {
       onLog('Sign', `[${accName}] ⏱️ 云电脑当前正处于 1 小时挂机会话中，桌面正在认领，打卡自动复用挂机会话。`, 'info');
       return { success: true, isCompleted: false, message: '挂机会话正在执行认领' };
@@ -416,12 +425,20 @@ async function executeNativeSign(client, acc, onLog = console.log) {
     if (!isRunning(mainDesktop)) {
       if (mainDesktop.autoBootEnabled !== false) {
         onLog('Sign', `[${accName}][${targetName}] 云电脑未开机，正在下发开机唤醒指令以完成【登录AI云电脑】打卡...`, 'info');
-        await client.controlPower(targetId, 'poweron').catch(() => {});
+        await client.controlPower(targetId, 'poweron').catch((e) => {
+          onLog('Sign', `[${accName}][${targetName}] 下发开机指令异常: ${e.message}`, 'warning');
+        });
+        let booted = false;
         for (let i = 0; i < 6; i++) {
           await new Promise(r => setTimeout(r, 10000));
           const fresh = await client.getDesktops().catch(() => []);
           const target = (fresh || []).find(d => String(d.objId || d.desktopId) === targetId);
-          if (isRunning(target)) break;
+          if (isRunning(target)) { booted = true; break; }
+        }
+        if (!booted) {
+          onLog('Sign', `[${accName}][${targetName}] 等待 60 秒后仍未进入运行状态，跳过本次桌面认领并安排稍后复检。`, 'warning');
+          if (typeof client.scheduleSignVerify === 'function') client.scheduleSignVerify(onLog);
+          return { success: true, isCompleted: false, pendingVerify: true, message: '云电脑开机未就绪，稍后复检' };
         }
       } else {
         onLog('Sign', `[${accName}][${targetName}] 云电脑当前关机且未开启自动开机，已完成基本账号鉴权；待开机或运行挂机任务时将自动达成【登录AI云电脑】。`, 'info');

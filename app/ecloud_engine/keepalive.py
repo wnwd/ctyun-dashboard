@@ -66,6 +66,10 @@ def keepalive_probe(http: EcloudHttpUtil) -> KeepaliveOutcome:
             token_err = token_err or detail
         else:
             last_err = detail
+    except Exception as e:
+        detail = f"[NET] {type(e).__name__}: {e}"
+        log.warning("USER_GET_INFO network error: %s", detail)
+        last_err = detail
 
     # 2. 桌面列表
     try:
@@ -79,6 +83,10 @@ def keepalive_probe(http: EcloudHttpUtil) -> KeepaliveOutcome:
             token_err = token_err or detail
         else:
             last_err = detail
+    except Exception as e:
+        detail = f"[NET] {type(e).__name__}: {e}"
+        log.warning("USER_GET_DEVICE_INFO network error: %s", detail)
+        last_err = detail
 
     # 3. 探针上报（模拟一条登录探针事件；失败不影响保活判定）
     try:
@@ -90,6 +98,11 @@ def keepalive_probe(http: EcloudHttpUtil) -> KeepaliveOutcome:
         if _is_token_expired(e):
             token_err = token_err or detail
         elif not last_err:
+            last_err = detail
+    except Exception as e:
+        detail = f"[NET] {type(e).__name__}: {e}"
+        log.warning("PROBE_QKK_BATCHPUSH network error: %s", detail)
+        if not last_err:
             last_err = detail
 
     if success:
@@ -133,10 +146,12 @@ def _push_probe(http: EcloudHttpUtil) -> None:
 
 def _is_token_expired(err: EcloudError) -> bool:
     """判断错误是否表示 token 失效需要重新登录。"""
+    if str(getattr(err, "code", "") or "") == "401":
+        return True
     # Keep hints token-specific. "access" / "超时" over-matched transient errors
     # (accessKey mentions, gateway timeouts) → wrongly forced password relogin.
     token_expired_hints = [
-        "token", "登录失效", "未登录", "请重新登录",
+        "token", "unauthorized", "登录失效", "未登录", "请重新登录",
         "授权", "过期",
     ]
     msg = (err.message or "").lower()

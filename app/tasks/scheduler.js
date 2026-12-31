@@ -1,46 +1,101 @@
 const { executeNativeAiChat, executeNativeSign, executeNativeHang } = require('./native_tasks');
 
-function getBeijingDate() {
-  const d = new Date();
-  return new Date(d.toLocaleString('en-US', { timeZone: 'Asia/Shanghai' }));
+const BJ_OFFSET_MS = 8 * 3600 * 1000;
+
+/** 纯 UTC+8 算术构造北京时间视图，彻底避免宿主机夏令时 (DST) 偏移 */
+function getBeijingNowParts(nowMs = Date.now()) {
+  const shifted = new Date(nowMs + BJ_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes(),
+    second: shifted.getUTCSeconds(),
+    dow: shifted.getUTCDay(),
+    ms: nowMs
+  };
 }
 
-function getBeijingDateStr() {
-  const d = new Date();
-  return d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+function getBeijingDate(nowMs = Date.now()) {
+  const p = getBeijingNowParts(nowMs);
+  // 返回带有明确北京时区语义的 Date 对象，兼容外部只读调用
+  return {
+    getFullYear: () => p.year,
+    getMonth: () => p.month - 1,
+    getDate: () => p.day,
+    getHours: () => p.hour,
+    getMinutes: () => p.minute,
+    getSeconds: () => p.second,
+    getDay: () => p.dow,
+    getTime: () => p.ms,
+    toMinKey: () => `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}T${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`
+  };
 }
 
-function getBeijingTimeString() {
-  const d = new Date();
-  return d.toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
+function getBeijingDateStr(nowMs = Date.now()) {
+  const p = getBeijingNowParts(nowMs);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
 }
 
-function matchCronField(field, val) {
-  if (field === '*') return true;
-  const parts = field.split(',');
-  for (const part of parts) {
+function getBeijingTimeString(nowMs = Date.now()) {
+  const p = getBeijingNowParts(nowMs);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}:${String(p.second).padStart(2, '0')}`;
+}
+
+function matchCronField(field, val, opts = {}) {
+  if (!field || field === '*') return true;
+  const maxVal = Number.isFinite(opts.max) ? opts.max : 59;
+  const isDow = !!opts.isDow;
+  const norm = (n) => (isDow && n === 7 ? 0 : n);
+  const target = norm(val);
+
+  const parts = String(field).split(',');
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) continue;
     if (part.includes('/')) {
-      const [range, step] = part.split('/');
-      const stepNum = parseInt(step, 10);
+      const [range, stepStr] = part.split('/');
+      const stepNum = parseInt(stepStr, 10);
+      if (!Number.isFinite(stepNum) || stepNum <= 0) continue;
       if (range === '*') {
-        if (val % stepNum === 0) return true;
+        if (target % stepNum === 0) return true;
+      } else if (range.includes('-')) {
+        const [startRaw, endRaw] = range.split('-').map(Number);
+        if (!Number.isFinite(startRaw) || !Number.isFinite(endRaw)) continue;
+        for (let cur = startRaw; cur <= endRaw; cur += stepNum) {
+          if (norm(cur) === target) return true;
+        }
       } else {
-        const [start, end] = range.split('-').map(Number);
-        if (val >= start && val <= end && (val - start) % stepNum === 0) return true;
+        // 标准 start/step 语法（如 5/15 表示从 5 开始到最大值每隔 15 匹配）
+        const startRaw = parseInt(range, 10);
+        if (!Number.isFinite(startRaw)) continue;
+        for (let cur = startRaw; cur <= maxVal; cur += stepNum) {
+          if (norm(cur) === target) return true;
+        }
       }
     } else if (part.includes('-')) {
-      const [start, end] = part.split('-').map(Number);
-      if (val >= start && val <= end) return true;
+      const [startRaw, endRaw] = part.split('-').map(Number);
+      if (!Number.isFinite(startRaw) || !Number.isFinite(endRaw)) continue;
+      if (startRaw <= endRaw) {
+        for (let cur = startRaw; cur <= endRaw; cur++) {
+          if (norm(cur) === target) return true;
+        }
+      } else {
+        // 支持跨零区间（如 22-2）
+        if (target >= norm(startRaw) || target <= norm(endRaw)) return true;
+      }
     } else {
-      if (parseInt(part, 10) === val) return true;
+      const num = parseInt(part, 10);
+      if (Number.isFinite(num) && norm(num) === target) return true;
     }
   }
   return false;
 }
 
-function shouldRunCron(cronExpr, date = new Date()) {
+function shouldRunCron(cronExpr, date = getBeijingDate()) {
   if (!cronExpr) return false;
-  const parts = cronExpr.trim().split(/\s+/);
+  const parts = String(cronExpr).trim().split(/\s+/);
   if (parts.length !== 5) return false;
   const [minStr, hourStr, domStr, monthStr, dowStr] = parts;
   const min = date.getMinutes();
@@ -49,11 +104,19 @@ function shouldRunCron(cronExpr, date = new Date()) {
   const month = date.getMonth() + 1;
   const dow = date.getDay();
 
-  return matchCronField(minStr, min) &&
-         matchCronField(hourStr, hour) &&
-         matchCronField(domStr, dom) &&
-         matchCronField(monthStr, month) &&
-         matchCronField(dowStr, dow);
+  if (!matchCronField(minStr, min, { max: 59 })) return false;
+  if (!matchCronField(hourStr, hour, { max: 23 })) return false;
+  if (!matchCronField(monthStr, month, { max: 12 })) return false;
+
+  // 标准 Vixie Cron 语义：DOM 与 DOW 同时非 * 时取 OR；否则取 AND
+  const domRestricted = domStr !== '*';
+  const dowRestricted = dowStr !== '*';
+  const domOk = matchCronField(domStr, dom, { max: 31 });
+  const dowOk = matchCronField(dowStr, dow, { max: 7, isDow: true });
+  if (domRestricted && dowRestricted) {
+    return domOk || dowOk;
+  }
+  return domOk && dowOk;
 }
 
 class TaskScheduler {
@@ -96,8 +159,9 @@ class TaskScheduler {
     // 同时启动轻量级 30 秒轮询看门狗：防止设置热更新失效、跨日兜底，并支持高级分项Cron自定义触发
     if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => this.heartbeatTick(), 30000);
-    // 立即执行一次开机/重启检测
-    setTimeout(() => this.checkStartupCatchup(), 2000);
+    // 立即执行一次开机/重启检测（保存句柄以便 stop() 清理）
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.startupTimer = setTimeout(() => this.checkStartupCatchup(), 2000);
   }
 
   stop() {
@@ -109,14 +173,28 @@ class TaskScheduler {
       clearTimeout(this.nextRunTimer);
       this.nextRunTimer = null;
     }
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
   }
 
   getTargetTimes() {
     const settings = this.getSettings() || {};
     const cron = settings.cron || {};
-    const rawTimes = cron.executeTime || cron.taskTime || '01:20';
-    const list = rawTimes.split(/[,，\s]+/).map(t => t.trim()).filter(Boolean);
-    return list.length > 0 ? list : ['01:20'];
+    const rawTimes = String(cron.executeTime || cron.taskTime || '01:20');
+    const valid = [];
+    for (const item of rawTimes.split(/[,，\s]+/)) {
+      const m = item.trim().match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+      if (m) {
+        const hh = String(Number(m[1])).padStart(2, '0');
+        const mm = m[2];
+        const norm = `${hh}:${mm}`;
+        if (!valid.includes(norm)) valid.push(norm);
+      }
+    }
+    valid.sort();
+    return valid.length > 0 ? valid : ['01:20'];
   }
 
   /**
@@ -165,15 +243,15 @@ class TaskScheduler {
       const aiTask = tasks.find(t => t.name.includes('AI对话'));
       const hangTask = tasks.find(t => t.name.includes('使用1小时'));
 
-      if (this.taskGate(acc, 'sign') && !subCronMap.sign && !(loginTask && (loginTask.status === 2 || loginTask.current >= loginTask.total))) {
+      if (this.taskGate(acc, 'sign') && !subCronMap.sign && !(loginTask && (loginTask.status === 2 || (loginTask.total > 0 && loginTask.current >= loginTask.total)))) {
         allDone = false;
         break;
       }
-      if (this.taskGate(acc, 'aiChat') && !subCronMap.aiChat && !(aiTask && (aiTask.status === 2 || aiTask.current >= aiTask.total))) {
+      if (this.taskGate(acc, 'aiChat') && !subCronMap.aiChat && !(aiTask && (aiTask.status === 2 || (aiTask.total > 0 && aiTask.current >= aiTask.total)))) {
         allDone = false;
         break;
       }
-      if (this.taskGate(acc, 'cloudHang') && !subCronMap.cloudHang && !(hangTask && (hangTask.status === 2 || hangTask.current >= hangTask.total))) {
+      if (this.taskGate(acc, 'cloudHang') && !subCronMap.cloudHang && !(hangTask && (hangTask.status === 2 || (hangTask.total > 0 && hangTask.current >= hangTask.total)))) {
         allDone = false;
         break;
       }
@@ -221,31 +299,33 @@ class TaskScheduler {
     }
 
     const targetTimes = this.getTargetTimes();
-    const bj = getBeijingDate();
-    const currentMs = bj.getTime();
+    const p = getBeijingNowParts();
+    const nowUtcMs = p.ms;
+    const todayMidnightUtcMs = Date.UTC(p.year, p.month - 1, p.day, 0, 0, 0, 0) - BJ_OFFSET_MS;
 
-    let nextTargetDate = null;
+    let nextTargetMs = null;
+    let targetH = '01';
+    let targetM = '20';
     for (const timeStr of targetTimes) {
       const [h, m] = timeStr.split(':').map(Number);
-      const candidate = new Date(bj.getTime());
-      candidate.setHours(h, m, 0, 0);
-      if (candidate.getTime() > currentMs) {
-        if (!nextTargetDate || candidate.getTime() < nextTargetDate.getTime()) {
-          nextTargetDate = candidate;
-        }
+      if (!Number.isFinite(h) || !Number.isFinite(m)) continue;
+      const candMs = todayMidnightUtcMs + (h * 3600 + m * 60) * 1000;
+      if (candMs > nowUtcMs && (nextTargetMs === null || candMs < nextTargetMs)) {
+        nextTargetMs = candMs;
+        targetH = String(h).padStart(2, '0');
+        targetM = String(m).padStart(2, '0');
       }
     }
 
-    if (!nextTargetDate) {
+    if (nextTargetMs === null) {
       const [h, m] = targetTimes[0].split(':').map(Number);
-      const tomorrow = new Date(bj.getTime() + 24 * 3600 * 1000);
-      tomorrow.setHours(h, m, 0, 0);
-      nextTargetDate = tomorrow;
+      nextTargetMs = todayMidnightUtcMs + 86400 * 1000 + (h * 3600 + m * 60) * 1000;
+      targetH = String(h).padStart(2, '0');
+      targetM = String(m).padStart(2, '0');
     }
 
-    const delayMs = Math.max(1000, nextTargetDate.getTime() - currentMs);
-    const targetH = String(nextTargetDate.getHours()).padStart(2, '0');
-    const targetM = String(nextTargetDate.getMinutes()).padStart(2, '0');
+    const rawDelay = nextTargetMs - nowUtcMs;
+    const delayMs = Number.isFinite(rawDelay) ? Math.max(1000, rawDelay) : 60000;
     const hoursAway = (delayMs / 3600000).toFixed(1);
 
     this.appendLog('Scheduler', `⏰ 下一次自动化任务将在北京时间 ${targetH}:${targetM} 准时执行 (约 ${hoursAway} 小时后)。`, 'info');
@@ -300,12 +380,153 @@ class TaskScheduler {
     return { list: excluded, text: excluded.map(k => names[k]).join('、') || '无' };
   }
 
+  async executeAutoRedeemForAccount(client, acc) {
+    try {
+      const rConf = acc.redeemConfig || {};
+      const todayStr = getBeijingDateStr();
+
+      if (rConf.lastRedeemDate !== todayStr && rConf.prodId) {
+        const cstDay = parseInt(todayStr.split('-')[2], 10);
+        const ym = todayStr.split('-');
+        const lastDayOfMonth = new Date(Number(ym[0]), Number(ym[1]), 0).getDate();
+        let shouldRedeem = false;
+        let reason = '';
+
+        if (rConf.scheduleType === 'daily') {
+          shouldRedeem = true;
+          reason = '命中每日兑换策略';
+        } else if (rConf.scheduleType === 'interval_days') {
+          if (!rConf.lastRedeemDate) {
+            shouldRedeem = true;
+            reason = '首次执行间隔兑换';
+          } else {
+            const diffDays = Math.floor((new Date(todayStr).getTime() - new Date(rConf.lastRedeemDate).getTime()) / (1000 * 3600 * 24));
+            if (diffDays >= (parseInt(rConf.intervalDays) || 30)) {
+              shouldRedeem = true;
+              reason = `已间隔 ${diffDays} 天，达到设定的 ${rConf.intervalDays} 天`;
+            }
+          }
+        } else {
+          const days = Array.isArray(rConf.monthlyDays) ? rConf.monthlyDays : [-1];
+          if (days.includes(cstDay) || (days.includes(-1) && cstDay === lastDayOfMonth)) {
+            shouldRedeem = true;
+            reason = (days.includes(-1) && cstDay === lastDayOfMonth) ? `命中月末最后一天 (${cstDay}号) 兑换策略` : `命中每月 ${cstDay} 号兑换策略`;
+          }
+        }
+
+        if (shouldRedeem) {
+          const prodType = rConf.prodType || 'pointstplupgrade';
+          const pId = Number(rConf.prodId);
+          const needsDesktop = [17023101, 17023111, 17024101, 17026101, 17026111].includes(pId) ||
+            ['pointstplupgrade', 'pointsdiskupgrade'].includes(String(prodType).toLowerCase().trim());
+
+          const targetDesktopId = parseInt(rConf.desktopId) || parseInt(client.metrics?.desktopId) || parseInt(acc.stats?.desktopId) || 0;
+          if (needsDesktop && !targetDesktopId) {
+            this.appendLog('Redeem', `[${acc.name}] 自动兑换跳过: 该商品必须绑定云电脑，但名下未找到有效设备`, 'warning');
+          } else {
+            const buyTimes = Math.max(1, parseInt(rConf.maxRedeemTimes) || 1);
+            const totalCost = Number(rConf.costPoints) * buyTimes;
+            this.appendLog('Redeem', `[${acc.name}] ${reason}，准备自动下单兑换【${rConf.prodName || rConf.prodId}】x${buyTimes}，总计 ${totalCost} 积分...`, 'info');
+
+            let success = false;
+            let lastMsg = '';
+            let isRisk = false;
+
+            const orderAttrs = [];
+            if (needsDesktop) {
+              orderAttrs.push({ attrKey: 'bindDesktopId', attrVal: Number(targetDesktopId) });
+            } else {
+              orderAttrs.push({ attrKey: 'mobilephone' });
+            }
+
+            const payload = {
+              busiChannel: '010',
+              orderType: 1,
+              pointType: Number(rConf.pointType) || 1,
+              points: totalCost,
+              sku: [{
+                execSort: 1,
+                prodId: Number(rConf.prodId),
+                prodType,
+                attrs: orderAttrs
+              }]
+            };
+
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                if (attempt > 1) {
+                  this.appendLog('Redeem', `[${acc.name}] 正在进行第 ${attempt}/3 次自动重试...`, 'info');
+                  await new Promise(r => setTimeout(r, 3000));
+                }
+                const res = await fetch('https://desk.ctyun.cn/selforder/api/selforder/paas/placeOrder', {
+                  method: 'POST',
+                  signal: AbortSignal.timeout(30000),
+                  headers: client.getSignedHeaders({ 'Content-Type': 'application/json;charset=UTF-8' }),
+                  body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (data.code === 0) {
+                  success = true;
+                  this.appendLog('Redeem', `[${acc.name}] ✅ 成功一次性完成【${rConf.prodName || rConf.prodId}】x${buyTimes} 自动兑换，共消耗 ${totalCost} 积分！`, 'success');
+                  break;
+                }
+                lastMsg = data.msg || `错误码 ${data.code}`;
+
+                const isFatal =
+                  lastMsg.includes('积分不足') ||
+                  lastMsg.includes('点数不足') ||
+                  lastMsg.includes('余额不足') ||
+                  lastMsg.includes('风控') ||
+                  lastMsg.includes('频繁') ||
+                  lastMsg.includes('异常操作') ||
+                  lastMsg.includes('超过最大') ||
+                  lastMsg.includes('上限');
+
+                if (isFatal) {
+                  if (lastMsg.includes('风控') || lastMsg.includes('频繁') || lastMsg.includes('异常操作')) {
+                    isRisk = true;
+                  }
+                  this.appendLog('Redeem', `[${acc.name}] 自动下单触发限制 (${lastMsg})，终止重试。`, 'warning');
+                  break;
+                }
+
+                this.appendLog('Redeem', `[${acc.name}] 第 ${attempt} 次自动兑换未成功: ${lastMsg}`, 'warning');
+              } catch (e) {
+                lastMsg = e.message;
+                this.appendLog('Redeem', `[${acc.name}] 第 ${attempt} 次网络异常: ${lastMsg}`, 'warning');
+              }
+            }
+
+            if (success) {
+              rConf.lastRedeemDate = todayStr;
+              acc.redeemConfig = rConf;
+              this.saveConfig();
+              this.sendNotification(
+                acc,
+                `🎉 天翼云自动兑换成功 - ${acc.name}`,
+                `策略: ${reason}\n账号【${acc.name}】成功兑换【${rConf.prodName || rConf.prodId}】x${buyTimes}，共消耗 ${totalCost} 积分。`
+              );
+            } else if (isRisk) {
+              this.appendLog('Redeem', `[${acc.name}] 自动兑换触发风控已自动中止: ${lastMsg}`, 'error');
+            } else {
+              this.appendLog('Redeem', `[${acc.name}] 自动兑换失败（已重试 3 次）: ${lastMsg}`, 'error');
+            }
+          }
+        }
+      } else if (rConf.lastRedeemDate === todayStr && rConf.prodId) {
+        this.appendLog('Redeem', `[${acc.name}] 今日自动兑换已完成，跳过重复执行。`, 'info');
+      }
+    } catch (e) {
+      this.appendLog('Redeem', `[${acc.name}] 自动兑换执行异常: ${e.message}`, 'error');
+    }
+  }
+
   /**
    * 30 秒巡检看门狗：负责准点分钟匹配、高级 Cron 触发以及热更新重调度
    */
   async heartbeatTick() {
     const bj = getBeijingDate();
-    const currentMinKey = bj.toISOString().substring(0, 16); // YYYY-MM-DDTHH:mm
+    const currentMinKey = bj.toMinKey(); // YYYY-MM-DDTHH:mm（纯北京时间）
     if (this.lastTriggerMinute === currentMinKey) return;
 
     const currentHm = `${String(bj.getHours()).padStart(2, '0')}:${String(bj.getMinutes()).padStart(2, '0')}`;
@@ -332,36 +553,23 @@ class TaskScheduler {
     }
 
     // 2. 如果启用了辅助规则且填写了具体 Cron 表达式：
-    // 则严格以用户填写的各项辅助规则为准独立执行，未填写的分项则兜底遵循主调度中心时间
+    // 仅对天翼云账号执行分项任务（ydpc/ecloud 走独立保活看护循环，不进入天翼云任务链）；
+    // 未填写的分项由 scheduleNextRun() 主时间点按 subCronMap 统一兜底，避免同一分钟三重并发。
     const accounts = (this.getAccounts() || []).filter(a => a.enabled);
+    const ctyunAccounts = accounts.filter(a => a.platform !== 'ydpc' && a.platform !== 'ecloud');
+    let triggeredAny = false;
 
     // 2.1 每日签到打卡分项规则
-    if (cron.signCron?.trim()) {
-      if (shouldRunCron(cron.signCron.trim(), bj)) {
-        this.lastTriggerMinute = currentMinKey;
-        this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [签到打卡] (Cron: ${cron.signCron})...`, 'info');
-        for (const acc of accounts) {
-          if (this.taskGate(acc, 'sign')) {
-            const client = this.getClient(acc);
-            executeNativeSign(client, acc, (src, msg, lvl) => this.appendLog(src, `[${acc.name}] ${msg}`, lvl))
-              .then(signRes => {
-                if (signRes && signRes.isCompleted) {
-                  acc.stats.lastSignTime = getBeijingTimeString();
-                  this.saveConfig();
-                }
-              })
-              .catch(() => {});
-          }
-        }
-      }
-    } else if (targetTimes.includes(currentHm) && this.lastCompletedDate !== todayStr) {
-      // 辅助规则未配置该项，按主时间点兜底
-      for (const acc of accounts) {
+    if (cron.signCron?.trim() && shouldRunCron(cron.signCron.trim(), bj)) {
+      triggeredAny = true;
+      this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [签到打卡] (Cron: ${cron.signCron})...`, 'info');
+      for (const acc of ctyunAccounts) {
         if (this.taskGate(acc, 'sign')) {
           const client = this.getClient(acc);
           executeNativeSign(client, acc, (src, msg, lvl) => this.appendLog(src, `[${acc.name}] ${msg}`, lvl))
             .then(signRes => {
               if (signRes && signRes.isCompleted) {
+                acc.stats = acc.stats || {};
                 acc.stats.lastSignTime = getBeijingTimeString();
                 this.saveConfig();
               }
@@ -372,20 +580,10 @@ class TaskScheduler {
     }
 
     // 2.2 AI 智能对话分项规则
-    if (cron.aiChatCron?.trim()) {
-      if (shouldRunCron(cron.aiChatCron.trim(), bj)) {
-        this.lastTriggerMinute = currentMinKey;
-        this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [AI 对话] (Cron: ${cron.aiChatCron})...`, 'info');
-        for (const acc of accounts) {
-          if (this.taskGate(acc, 'aiChat')) {
-            const client = this.getClient(acc);
-            executeNativeAiChat(client, acc, (src, msg, lvl) => this.appendLog(src, `[${acc.name}] ${msg}`, lvl)).catch(() => {});
-          }
-        }
-      }
-    } else if (targetTimes.includes(currentHm) && this.lastCompletedDate !== todayStr) {
-      // 辅助规则未配置该项，按主时间点兜底
-      for (const acc of accounts) {
+    if (cron.aiChatCron?.trim() && shouldRunCron(cron.aiChatCron.trim(), bj)) {
+      triggeredAny = true;
+      this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [AI 对话] (Cron: ${cron.aiChatCron})...`, 'info');
+      for (const acc of ctyunAccounts) {
         if (this.taskGate(acc, 'aiChat')) {
           const client = this.getClient(acc);
           executeNativeAiChat(client, acc, (src, msg, lvl) => this.appendLog(src, `[${acc.name}] ${msg}`, lvl)).catch(() => {});
@@ -394,19 +592,9 @@ class TaskScheduler {
     }
 
     // 2.3 云电脑挂机守护分项规则
-    if (cron.cloudHangCron?.trim()) {
-      if (shouldRunCron(cron.cloudHangCron.trim(), bj)) {
-        this.lastTriggerMinute = currentMinKey;
-        this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [云电脑挂机] (Cron: ${cron.cloudHangCron})...`, 'info');
-        for (const acc of accounts) {
-          if (this.taskGate(acc, 'cloudHang')) {
-            const client = this.getClient(acc);
-            executeNativeHang(client, acc, (src, msg, lvl) => this.appendLog(src, `[${acc.name}] ${msg}`, lvl)).catch(() => {});
-          }
-        }
-      }
-    } else if (targetTimes.includes(currentHm) && this.lastCompletedDate !== todayStr) {
-      // 辅助规则未配置该项，按主时间点兜底
+    if (cron.cloudHangCron?.trim() && shouldRunCron(cron.cloudHangCron.trim(), bj)) {
+      triggeredAny = true;
+      this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [云电脑挂机] (Cron: ${cron.cloudHangCron})...`, 'info');
       for (const acc of accounts) {
         if (this.taskGate(acc, 'cloudHang') && acc.platform !== 'ydpc' && acc.platform !== 'ecloud') {
           const client = this.getClient(acc);
@@ -415,26 +603,20 @@ class TaskScheduler {
       }
     }
 
-    // 2.4 自动兑换与抽奖分项规则
-    if (cron.redeemCron?.trim()) {
-      if (shouldRunCron(cron.redeemCron.trim(), bj)) {
-        this.lastTriggerMinute = currentMinKey;
-        this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [自动兑换/抽奖] (Cron: ${cron.redeemCron})...`, 'info');
-        for (const acc of accounts) {
-          if (acc.features?.autoRedeem) {
-            const client = this.getClient(acc);
-            client.getRewards().catch(() => {});
-          }
-        }
-      }
-    } else if (targetTimes.includes(currentHm) && this.lastCompletedDate !== todayStr) {
-      // 辅助规则未配置该项，按主时间点兜底 (兑换仍受自身策略日限制约，由完整流程内判定)
+    // 2.4 自动兑换与抽奖分项规则（真实调用 placeOrder 下单逻辑，而非只读目录 getRewards）
+    if (cron.redeemCron?.trim() && shouldRunCron(cron.redeemCron.trim(), bj)) {
+      triggeredAny = true;
+      this.appendLog('Scheduler', `⏰ 触发分项辅助规则 [自动兑换/抽奖] (Cron: ${cron.redeemCron})...`, 'info');
       for (const acc of accounts) {
         if (acc.features?.autoRedeem && acc.platform !== 'ydpc' && acc.platform !== 'ecloud') {
           const client = this.getClient(acc);
-          client.getRewards().catch(() => {});
+          this.executeAutoRedeemForAccount(client, acc).catch(() => {});
         }
       }
+    }
+
+    if (triggeredAny) {
+      this.lastTriggerMinute = currentMinKey;
     }
   }
 
@@ -474,27 +656,20 @@ class TaskScheduler {
       const client = this.getClient(acc);
       const accSummary = { name: acc.name, sign: false, aiChat: false, hang: false };
 
-      // 移动云电脑 (YDPc) 独立调度分支：仅执行 SOHO 心跳与 CAG TCP 握手保活
-      // 【2026-09-22 用户要求】原"关机自动拉起"已移除（自动开机守护改由客户端侧按双开关独立判定），
-      // 本分支不再下发任何电源指令。
+      // 移动云电脑 (YDPc) 独立调度分支：与 ecloud 一致采用幂等收敛，尊重 keepAlive 开关、
+      // 底座闸门与数据面抑制规则，不再绕开 YdpcClient 自行直发心跳/CAG 握手。
       if (acc.platform === 'ydpc') {
         try {
-          this.appendLog('Scheduler', `[${acc.name}] 正在执行移动爱家例行保活巡检...`, 'info', acc.name, 'ydpc');
-          if (client.refreshVms) await client.refreshVms();
-          const vms = acc.vms || client.metrics?.vms || [];
-          for (const vm of vms) {
-            if (vm.keepaliveEnabled !== false) {
-              // 【2026-09-23 合并】SOHO 心跳与 CAG 握手共用一个"控制面保活"开关
-              if (acc.features?.controlPlaneKeepalive !== false && client.sendHeartbeat) {
-                await client.sendHeartbeat(vm.userServiceId).catch(() => {});
-              }
-              if (acc.features?.controlPlaneKeepalive !== false && client.pingCag) {
-                await client.pingCag(vm.userServiceId, 3).catch(() => {});
-              }
-            }
+          const on = this.taskGate(acc, 'keepAlive', client);
+          if (on && !client.workerRunning && typeof client.startKeepAliveWorker === 'function') {
+            this.appendLog('Scheduler', `[${acc.name}] 移动爱家保活看护未在运行，正在拉起...`, 'info', acc.name, 'ydpc');
+            client.startKeepAliveWorker();
+          } else if (!on && client.workerRunning && typeof client.stopKeepAliveWorker === 'function') {
+            this.appendLog('Scheduler', `[${acc.name}] 移动爱家账号级保活已关闭，停止看护循环`, 'info', acc.name, 'ydpc');
+            client.stopKeepAliveWorker();
           }
         } catch (err) {
-          this.appendLog('Scheduler', `[${acc.name}] 移动爱家保活巡检异常: ${err.message}`, 'error', acc.name, 'ydpc');
+          this.appendLog('Scheduler', `[${acc.name}] 移动爱家保活看护检查异常: ${err.message}`, 'error', acc.name, 'ydpc');
         }
 
         // 账号间防风控随机退避
@@ -603,149 +778,7 @@ class TaskScheduler {
           if (excludeSet?.redeem) {
             this.appendLog('Scheduler', `[${acc.name}] 分项 [自动兑换] 由独立 Cron 管辖，本次主调度跳过。`, 'info');
           } else {
-          try {
-            const rConf = acc.redeemConfig || {};
-            const todayStr = getBeijingDateStr();
-
-            if (rConf.lastRedeemDate !== todayStr && rConf.prodId) {
-              // 策略判定 (每月指定日含月末-1 / 每日 / 间隔天数)
-              const cstDay = parseInt(todayStr.split('-')[2], 10);
-              const ym = todayStr.split('-');
-              const lastDayOfMonth = new Date(Number(ym[0]), Number(ym[1]), 0).getDate();
-              let shouldRedeem = false;
-              let reason = '';
-
-              if (rConf.scheduleType === 'daily') {
-                shouldRedeem = true;
-                reason = '命中每日兑换策略';
-              } else if (rConf.scheduleType === 'interval_days') {
-                if (!rConf.lastRedeemDate) {
-                  shouldRedeem = true;
-                  reason = '首次执行间隔兑换';
-                } else {
-                  const diffDays = Math.floor((new Date(todayStr).getTime() - new Date(rConf.lastRedeemDate).getTime()) / (1000 * 3600 * 24));
-                  if (diffDays >= (parseInt(rConf.intervalDays) || 30)) {
-                    shouldRedeem = true;
-                    reason = `已间隔 ${diffDays} 天，达到设定的 ${rConf.intervalDays} 天`;
-                  }
-                }
-              } else {
-                // monthly_days (默认)：monthlyDays 数组，-1 代表月末最后一天
-                const days = Array.isArray(rConf.monthlyDays) ? rConf.monthlyDays : [-1];
-                if (days.includes(cstDay) || (days.includes(-1) && cstDay === lastDayOfMonth)) {
-                  shouldRedeem = true;
-                  reason = (days.includes(-1) && cstDay === lastDayOfMonth) ? `命中月末最后一天 (${cstDay}号) 兑换策略` : `命中每月 ${cstDay} 号兑换策略`;
-                }
-              }
-
-              if (shouldRedeem) {
-                const prodType = rConf.prodType || 'pointstplupgrade';
-                const pId = Number(rConf.prodId);
-                // 判断商品是否需要绑定云电脑
-                const needsDesktop = [17023101, 17023111, 17024101, 17026101, 17026111].includes(pId) ||
-                  ['pointstplupgrade', 'pointsdiskupgrade'].includes(String(prodType).toLowerCase().trim());
-
-                const targetDesktopId = parseInt(rConf.desktopId) || parseInt(client.metrics.desktopId) || parseInt(acc.stats?.desktopId) || 0;
-                if (needsDesktop && !targetDesktopId) {
-                  this.appendLog('Redeem', `[${acc.name}] 自动兑换跳过: 该商品必须绑定云电脑，但名下未找到有效设备`, 'warning');
-                } else {
-                  const buyTimes = Math.max(1, parseInt(rConf.maxRedeemTimes) || 1);
-                  const totalCost = Number(rConf.costPoints) * buyTimes;
-                  this.appendLog('Redeem', `[${acc.name}] ${reason}，准备自动下单兑换【${rConf.prodName || rConf.prodId}】x${buyTimes}，总计 ${totalCost} 积分...`, 'info');
-
-                  let success = false;
-                  let lastMsg = '';
-                  let isRisk = false;
-
-                  // 报文属性构建
-                  const orderAttrs = [];
-                  if (needsDesktop) {
-                    orderAttrs.push({ attrKey: 'bindDesktopId', attrVal: Number(targetDesktopId) });
-                  } else {
-                    orderAttrs.push({ attrKey: 'mobilephone' });
-                  }
-
-                  // 原子总积分下单：单笔请求直传总积分 points = costPoints * times
-                  // 天翼云 PaaS 将在云端一次性合并处理，直接生成 xN 扩容工单，彻底规避连续发单导致的扩容中锁定冲突！
-                  const payload = {
-                    busiChannel: '010',
-                    orderType: 1,
-                    pointType: Number(rConf.pointType) || 1,
-                    points: totalCost,
-                    sku: [{
-                      execSort: 1,
-                      prodId: Number(rConf.prodId),
-                      prodType,
-                      attrs: orderAttrs
-                    }]
-                  };
-
-                  for (let attempt = 1; attempt <= 3; attempt++) {
-                    try {
-                      if (attempt > 1) {
-                        this.appendLog('Redeem', `[${acc.name}] 正在进行第 ${attempt}/3 次自动重试...`, 'info');
-                        await new Promise(r => setTimeout(r, 3000));
-                      }
-                      const res = await fetch('https://desk.ctyun.cn/selforder/api/selforder/paas/placeOrder', {
-                        method: 'POST',
-                        headers: client.getSignedHeaders({ 'Content-Type': 'application/json;charset=UTF-8' }),
-                        body: JSON.stringify(payload)
-                      });
-                      const data = await res.json();
-                      if (data.code === 0) {
-                        success = true;
-                        this.appendLog('Redeem', `[${acc.name}] ✅ 成功一次性完成【${rConf.prodName || rConf.prodId}】x${buyTimes} 自动兑换，共消耗 ${totalCost} 积分！`, 'success');
-                        break;
-                      }
-                      lastMsg = data.msg || `错误码 ${data.code}`;
-
-                      const isFatal = 
-                        lastMsg.includes('积分不足') || 
-                        lastMsg.includes('点数不足') || 
-                        lastMsg.includes('余额不足') ||
-                        lastMsg.includes('风控') || 
-                        lastMsg.includes('频繁') || 
-                        lastMsg.includes('异常操作') ||
-                        lastMsg.includes('超过最大') ||
-                        lastMsg.includes('上限');
-
-                      if (isFatal) {
-                        if (lastMsg.includes('风控') || lastMsg.includes('频繁') || lastMsg.includes('异常操作')) {
-                          isRisk = true;
-                        }
-                        this.appendLog('Redeem', `[${acc.name}] 自动下单触发限制 (${lastMsg})，终止重试。`, 'warning');
-                        break;
-                      }
-
-                      this.appendLog('Redeem', `[${acc.name}] 第 ${attempt} 次自动兑换未成功: ${lastMsg}`, 'warning');
-                    } catch (e) {
-                      lastMsg = e.message;
-                      this.appendLog('Redeem', `[${acc.name}] 第 ${attempt} 次网络异常: ${lastMsg}`, 'warning');
-                    }
-                  }
-
-                  if (success) {
-                    rConf.lastRedeemDate = todayStr;
-                    acc.redeemConfig = rConf;
-                    this.saveConfig();
-                    this.sendNotification(
-                      acc,
-                      `🎉 天翼云自动兑换成功 - ${acc.name}`,
-                      `策略: ${reason}\n账号【${acc.name}】成功兑换【${rConf.prodName || rConf.prodId}】x${buyTimes}，共消耗 ${totalCost} 积分。`
-                    );
-                  } else if (isRisk) {
-                    this.appendLog('Redeem', `[${acc.name}] 自动兑换触发风控已自动中止: ${lastMsg}`, 'error');
-                  } else {
-                    this.appendLog('Redeem', `[${acc.name}] 自动兑换失败（已重试 3 次）: ${lastMsg}`, 'error');
-                  }
-                }
-              }
-            } else if (rConf.lastRedeemDate === todayStr && rConf.prodId) {
-              this.appendLog('Redeem', `[${acc.name}] 今日自动兑换已完成，跳过重复执行。`, 'info');
-            }
-          } catch (e) {
-            this.appendLog('Redeem', `[${acc.name}] 自动兑换执行异常: ${e.message}`, 'error');
-          }
+            await this.executeAutoRedeemForAccount(client, acc);
           }
         }
 
@@ -764,22 +797,23 @@ class TaskScheduler {
       }
     }
 
-    // 严格判定：只有当所有账号已开启的全部任务（包括挂机满 1 小时）都真正达成时，才标记今日流程圆满完成
-    let allAccountsFullyDone = true;
-    for (const acc of accounts) {
+    // 严格判定：只考核天翼云账号（移动爱家/移动公众无官方任务中心，必须跳过）
+    const ctyunAccountsForCheck = accounts.filter(a => a.platform !== 'ydpc' && a.platform !== 'ecloud');
+    let allAccountsFullyDone = ctyunAccountsForCheck.length > 0;
+    for (const acc of ctyunAccountsForCheck) {
       const client = this.getClient(acc);
       const tasks = client?.metrics?.officialTasks || [];
       const loginTask = tasks.find(t => t.name.includes('登录AI云电脑'));
       const aiTask = tasks.find(t => t.name.includes('AI对话'));
       const hangTask = tasks.find(t => t.name.includes('使用1小时'));
 
-      if (this.taskGate(acc, 'sign') && !(loginTask && (loginTask.status === 2 || loginTask.current >= loginTask.total))) {
+      if (this.taskGate(acc, 'sign') && !(loginTask && (loginTask.status === 2 || (loginTask.total > 0 && loginTask.current >= loginTask.total)))) {
         allAccountsFullyDone = false;
       }
-      if (this.taskGate(acc, 'aiChat') && !(aiTask && (aiTask.status === 2 || aiTask.current >= aiTask.total))) {
+      if (this.taskGate(acc, 'aiChat') && !(aiTask && (aiTask.status === 2 || (aiTask.total > 0 && aiTask.current >= aiTask.total)))) {
         allAccountsFullyDone = false;
       }
-      if (this.taskGate(acc, 'cloudHang') && !(hangTask && (hangTask.status === 2 || hangTask.current >= hangTask.total))) {
+      if (this.taskGate(acc, 'cloudHang') && !(hangTask && (hangTask.status === 2 || (hangTask.total > 0 && hangTask.current >= hangTask.total)))) {
         allAccountsFullyDone = false;
       }
     }
@@ -821,4 +855,4 @@ class TaskScheduler {
   }
 }
 
-module.exports = { TaskScheduler };
+module.exports = { TaskScheduler, shouldRunCron, matchCronField, getBeijingDate, getBeijingDateStr, getBeijingTimeString };

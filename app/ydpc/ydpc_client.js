@@ -558,12 +558,15 @@ class YdpcClient {
 
     const actionLower = (action || '').toLowerCase();
     if (actionLower === 'reboot') {
+      // 关机/重启前先停掉数据面任务，避免 SCG 数据面经 CEM 在重启间隙重复拉起或冲突
+      this.stopDataPlaneTask(usid, accName);
       this.appendLog('SOHO', `[${accName}] 正在向移动爱家下发【重启】指令 (userServiceId: ${usid})...`, 'info', accName, 'ydpc');
       const res = await this.sohoClient.rebootVm(usid);
       this.appendLog('SOHO', `[${accName}] ✅ 云电脑重启指令已生效！`, 'success', accName, 'ydpc');
       setTimeout(() => this.refreshVms().catch(() => {}), 3000);
       return res;
     } else if (actionLower === 'shutdown' || actionLower === 'poweroff') {
+      this.stopDataPlaneTask(usid, accName);
       this.appendLog('SOHO', `[${accName}] 正在向移动爱家下发【关机/断开】指令 (userServiceId: ${usid})...`, 'info', accName, 'ydpc');
       const res = await this.sohoClient.shutdownVm(usid);
       this.appendLog('SOHO', `[${accName}] ✅ 云电脑关机/断开指令已生效！`, 'success', accName, 'ydpc');
@@ -1119,15 +1122,16 @@ class YdpcClient {
   }
 
   stopDataPlaneTask(usid, accName) {
+    const key = String(usid);
     const name = accName || this.account.name || this.account.user;
-    const task = this.dataPlaneTasks.get(usid);
+    const task = this.dataPlaneTasks.get(key);
     if (!task) return;
     task.stopFlag = true;
     task.running = false;
     try { if (task.socket) task.socket.destroy(); } catch (e) { /* 已关闭 */ }
-    this.dataPlaneTasks.delete(usid);
-    this.appendLog('CAGRAW', `[${name}] 数据面保活已停止 (userServiceId: ${usid})`, 'info', name, 'ydpc');
-    this._recordVmAction(usid, '数据面保活已停止', 'off');
+    this.dataPlaneTasks.delete(key);
+    this.appendLog('CAGRAW', `[${name}] 数据面保活已停止 (userServiceId: ${key})`, 'info', name, 'ydpc');
+    this._recordVmAction(key, '数据面保活已停止', 'off');
   }
 
   startDataPlaneTask(vm, usid, accName) {
@@ -1336,11 +1340,18 @@ class YdpcClient {
           const exhausted = errMsg.includes('用完') || errMsg.includes('已用尽') ||
             errMsg.includes('计费周期') || errMsg.includes('到期') || errMsg.includes('欠费');
           if (exhausted) {
-            vm._durationExhausted = true;
-            vm.durationMode = 'limited';
-            vm.remainText = '⏱️ 0小时';
-            vm.remainHours = 0;
-            this.metrics.remainText = '⏱️ 0小时';
+            // 同时更新当前实时 VM 对象（refreshVms 每 60s 会重建 account.vms，避免只改到旧闭包引用导致死循环重启）
+            const liveVm = (this.account.vms || []).find(v => String(v.userServiceId) === String(usid));
+            for (const targetVm of [vm, liveVm]) {
+              if (!targetVm) continue;
+              targetVm._durationExhausted = true;
+              targetVm.durationMode = 'limited';
+              targetVm.remainText = '⏱️ 0小时';
+              targetVm.remainHours = 0;
+            }
+            if ((this.account.vms || []).every(v => v._durationExhausted || this.isVmLimitedExpired(v))) {
+              this.metrics.remainText = '⏱️ 0小时';
+            }
             this.appendLog('CAGRAW', `[${name}] 当前计费周期时长已耗尽，数据面保活无法建立（网关拒绝下发连接材料），已停止；改由控制面保活接管（若机器仍在运行）`, 'warning', name, 'ydpc');
             this._recordVmAction(usid, '时长已耗尽 · 数据面无法建立，改走控制面', 'warn');
             break;
@@ -1391,8 +1402,9 @@ class YdpcClient {
    * @param {number} intervalSec  快照间隔（秒）
    * @returns {Promise<object>} 验证报告
    */
-  async verifyKeepAliveEffect(durationSec = 60, intervalSec = 15) {
+  async verifyKeepAliveEffect(durationSec = 60, intervalSec = 15, opts = {}) {
     const accName = this.account.name || this.account.user;
+    const originCn = opts && opts.origin === 'auto' ? '保活效果自动核验' : '独立状态验证';
     const started = Date.now();
     const report = {
       ok: false,
@@ -1533,6 +1545,7 @@ class YdpcClient {
         }
       } catch (e) {
         this._effectVerifyRunning = false;
+        this.appendLog('KeepAlive', `[${accName}] ⚠️ 保活效果自动核验异常: ${(e && e.message) || e}`, 'warning', accName, 'ydpc');
       }
       if (this.workerRunning) this._effectWatchTimer = setTimeout(run, interval);
     };
@@ -1574,9 +1587,12 @@ class YdpcClient {
                                  this.account.features?.mqttKeepAlive === false &&
                                  this.account.features?.dataPlaneKeepalive === false;
         if (this.account.features?.keepAlive === false || isAllChannelsOff) {
-          // 账号级保活总开关关闭（或通道全关）→ 停掉所有数据面任务
+          // 账号级保活总开关关闭（或通道全关）→ 停掉所有数据面任务并断开 MQTT
           for (const usid of Array.from(this.dataPlaneTasks.keys())) {
             this.stopDataPlaneTask(usid, accName);
+          }
+          if (this.mqttClient && this.mqttClient.isConnected) {
+            try { this.mqttClient.disconnect(); } catch (e) {}
           }
           this.metrics.status = 'offline';
           this.metrics.lastHeartbeatResult = '自动化保活通道已全部关闭 (待命中)';
@@ -1597,7 +1613,7 @@ class YdpcClient {
         }
 
         const vms = this.account.vms || [];
-        const anyRunning = vms.some(v => String(v.vmStatus || '').includes('运行') || v.vmStatusCode === 1);
+        const anyRunning = vms.some(v => !isYdpcVmOff(v));
         if (!anyRunning) {
           this.metrics.status = 'offline';
           if (this.account.stats) this.account.stats.keepAliveStatus = 'offline';
@@ -1848,7 +1864,12 @@ class YdpcClient {
           } else if (doneParts.length > 0) {
             this._recordVmAction(vm.userServiceId, `✅ 保活巡检完成 · ${doneParts.join(' + ')}`, 'ok');
           } else if (dataPlaneActive) {
-            this._recordVmAction(vm.userServiceId, '数据面保活进行中 (raw ZTEC 隧道保持)', 'ok');
+            const dpTask = this.dataPlaneTasks.get(String(vm.userServiceId));
+            const dpPath = dpTask && dpTask.path;
+            const dpLabel = dpPath === 'scg'
+              ? 'SCG 底座数据面保活进行中'
+              : (dpPath === 'tls' ? '数据面保活进行中 (IPv4 TLS SPICE 隧道)' : '数据面保活进行中 (raw ZTEC 隧道保持)');
+            this._recordVmAction(vm.userServiceId, dpLabel, 'ok');
           } else if (isVmOff) {
             this._recordVmAction(vm.userServiceId, '已关机 · 未参与本轮巡检', 'off');
           } else if (!cpOn) {
@@ -1859,10 +1880,8 @@ class YdpcClient {
         // 账号级摘要：明确写出多机各自的归属（取代原先"运行中时永不刷新"的初始文案）
         this.metrics.lastHeartbeatResult = this.buildYdpcSummaryText();
 
-        // 保持官方 MQTT 3.1.1 over TLS 链路
-        if (this.account.features?.mqttKeepAlive !== false) {
-          await this.ensureMqttConnection().catch(() => {});
-        }
+        // 保持官方 MQTT 3.1.1 over TLS 链路（关闭开关时亦主动断开，避免泄漏长连接）
+        await this.ensureMqttConnection().catch(() => {});
 
       } catch (err) {
         this.metrics.status = 'offline';

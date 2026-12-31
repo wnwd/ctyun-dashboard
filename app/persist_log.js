@@ -37,6 +37,10 @@ const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_BOOT_LINES = 400;
 /** 回灌时单个文件最多从尾部读取的字节数，防止超大文件拖慢启动 */
 const TAIL_READ_MAX_BYTES = 2 * 1024 * 1024;
+/** 单日日志文件最大体积（默认 50MB），防止异常刷屏写满磁盘 */
+const DEFAULT_MAX_DAILY_BYTES = 50 * 1024 * 1024;
+/** 磁盘瞬时异常后的退避重试间隔（60s），避免单次 NAS 抖动永久关闭落盘 */
+const RETRY_COOLDOWN_MS = 60 * 1000;
 
 /** 北京时区的 YYYY-MM-DD（sv-SE 的日期格式恰好就是 ISO 形式） */
 function beijingDateString(d = new Date()) {
@@ -47,10 +51,13 @@ class LogPersister {
   constructor(opts = {}) {
     this.dir = opts.dir || path.join(process.cwd(), 'logs');
     this.retentionDays = Math.max(1, parseInt(opts.retentionDays, 10) || DEFAULT_RETENTION_DAYS);
+    this.maxDailyBytes = Math.max(1024 * 1024, parseInt(opts.maxDailyBytes, 10) || DEFAULT_MAX_DAILY_BYTES);
     this.onError = typeof opts.onError === 'function' ? opts.onError : () => {};
     this.enabled = false;
     this.currentDate = null;
     this.written = 0;
+    this._retryAfter = 0;
+    this._currentBytes = 0;
   }
 
   /** 初始化：建目录、确定当日文件、清理超期文件。失败则降级为仅内存。 */
@@ -72,21 +79,42 @@ class LogPersister {
     return path.join(this.dir, `${FILE_PREFIX}${dateStr}${FILE_SUFFIX}`);
   }
 
-  /** 追加一条原始日志条目。跨天自动滚动文件并触发清理。 */
+  /** 追加一条原始日志条目。跨天自动滚动文件并触发清理；瞬时磁盘错误在冷却后自动恢复。 */
   append(entry) {
-    if (!this.enabled || !entry) return false;
+    if (!entry) return false;
+    if (!this.enabled) {
+      if (!this._retryAfter || Date.now() < this._retryAfter) return false;
+      this.init();
+      if (!this.enabled) {
+        this._retryAfter = Date.now() + RETRY_COOLDOWN_MS;
+        return false;
+      }
+      this._retryAfter = 0;
+    }
     try {
       const dateStr = beijingDateString();
+      const targetFile = this.currentFile(dateStr);
       if (dateStr !== this.currentDate) {
         this.currentDate = dateStr;
+        this._currentBytes = 0;
         this.prune();
       }
-      fs.appendFileSync(this.currentFile(dateStr), JSON.stringify(entry) + '\n', 'utf8');
+      if (this._currentBytes === 0) {
+        try { this._currentBytes = fs.statSync(targetFile).size; } catch (e) { this._currentBytes = 0; }
+      }
+      const line = JSON.stringify(entry) + '\n';
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+      if (this._currentBytes + lineBytes > this.maxDailyBytes) {
+        return false;
+      }
+      fs.appendFileSync(targetFile, line, { encoding: 'utf8', mode: 0o600 });
+      this._currentBytes += lineBytes;
       this.written++;
       return true;
     } catch (e) {
       this.enabled = false;
-      this.onError(`日志落盘失败（已降级为仅内存日志）: ${e.message}`);
+      this._retryAfter = Date.now() + RETRY_COOLDOWN_MS;
+      this.onError(`日志落盘失败（暂降级为内存日志，60s 后自动重试）: ${e.message}`);
       return false;
     }
   }

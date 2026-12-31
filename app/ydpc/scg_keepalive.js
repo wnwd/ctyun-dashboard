@@ -830,6 +830,8 @@ function createFrameReader(sock) {
       sock.removeAllListeners('data');
       sock.removeAllListeners('error');
       sock.removeAllListeners('close');
+      // 保留空 error 监听器防止随后 destroy() 时冒出未捕获 'error' 事件
+      sock.on('error', () => {});
       closed = true;
       notify();
     },
@@ -979,7 +981,7 @@ async function scgHandshake(sock, { vmId = '', onLog } = {}) {
     const deadline = Date.now() + waitSeconds * 1000;
     while (Date.now() < deadline) {
       let frame;
-      try { frame = await reader.readFrame(2000); } catch (e) { continue; }
+      try { frame = await reader.readFrame(2000); } catch (e) { break; }
       if (!frame) continue;
       stats.frames += 1;
       reply(frame);

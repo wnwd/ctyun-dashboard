@@ -201,7 +201,8 @@ class SohoClient {
     }
 
     // 自动重登机制：若 SOHO 判定 token 过期或用户未登录 (如 code 4001, 4003, 1000100)
-    if (!isRetry && (result.code === 4001 || result.code === 4003 || result.msg?.includes('未登录') || result.msg?.includes('已失效'))) {
+    // 跳过 /login/* 端点本身，避免登录失败时递归调用 this.login() 引发无限登录风暴
+    if (!isRetry && !String(path || '').startsWith('/login/') && (result.code === 4001 || result.code === 4003 || result.msg?.includes('未登录') || result.msg?.includes('已失效'))) {
       if (this.savedUsername && this.savedPassword) {
         await this.login(this.savedUsername, this.savedPassword, this.accountType);
         return await this.fetchApi(path, data, method, true);
@@ -404,7 +405,11 @@ class SohoClient {
   }
 
   async heartbeat(userServiceId) {
-    return await this.fetchApi('/cc/cloudPc/heartbeat/v2', { userServiceId: Number(userServiceId) });
+    const res = await this.fetchApi('/cc/cloudPc/heartbeat/v2', { userServiceId: Number(userServiceId) });
+    if (res && res.code !== undefined && res.code !== 2000 && res.code !== 0) {
+      throw new Error(`SOHO 心跳接口返回异常 (code=${res.code}): ${res.msg || '未知错误'}`);
+    }
+    return res;
   }
 
   /**

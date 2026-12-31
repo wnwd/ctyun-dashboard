@@ -194,7 +194,20 @@ function redactForLog(value, maxLen = 1200) {
   };
   let text;
   try {
-    text = typeof value === 'string' ? value : JSON.stringify(walk(value));
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        try {
+          text = JSON.stringify(walk(JSON.parse(trimmed)));
+        } catch (_) {
+          text = value;
+        }
+      } else {
+        text = value;
+      }
+    } else {
+      text = JSON.stringify(walk(value));
+    }
   } catch (e) {
     text = String(value);
   }
@@ -723,7 +736,8 @@ function cagHttpsRequest(host, port, pathWithQuery, body, timeoutMs = DEFAULT_RE
 
     const startedAt = Date.now();
     if (wireLog) {
-      wireLog(`→ POST https://${host}:${port}${pathWithQuery}`, 'info');
+      const safePath = String(pathWithQuery || '').replace(/([?&](?:accessToken|password|token)=)[^&]*/gi, '$1<redacted>');
+      wireLog(`→ POST https://${host}:${port}${safePath}`, 'info');
       wireLog(`  请求体 (${payloadBuf.length}B): ${redactForLog(payload)}`, 'info');
     }
 
@@ -968,7 +982,8 @@ async function cagBootVm(firmAuth, opts = {}) {
       ['RspSecurity', '1']
     ]
       .filter(([, v]) => v !== undefined && v !== null && String(v) !== '')
-      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+      // encPassword 已由 zteCsapEncryptQueryValue 做好 + -> %2B 编码，不得再 encodeURIComponent 二次转义成 %252B
+      .map(([k, v]) => `${k}=${k === 'password' ? String(v) : encodeURIComponent(String(v))}`)
       .join('&');
 
     // getToken 是唯一"body 有辅助参数"的 action：clienttype/hardware/nettype/ostype

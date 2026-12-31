@@ -55,7 +55,7 @@ function probePythonInterpreter(pythonPath, extraArgs = []) {
     child.stderr.on('data', (c) => { err += c; });
     const t = setTimeout(() => { try { child.kill(); } catch (_) { /* 已退出 */ } resolve({ ok: false, detail: '探测超时' }); }, PYTHON_PROBE_TIMEOUT_MS);
     child.on('error', (e) => { clearTimeout(t); resolve({ ok: false, detail: `${e.code || ''} ${e.message}`.trim() }); });
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       clearTimeout(t);
       if (code === 0 && out.trim()) resolve({ ok: true, detail: out.trim() });
       else resolve({ ok: false, detail: (err || '').trim().split('\n')[0] || `exit=${code}` });
@@ -128,6 +128,8 @@ class EcloudEngine extends (require('events').EventEmitter) {
 
     this._proc = null;
     this._state = EngineState.STOPPED;
+    this._stopping = false;
+    this._startPromise = null;
     this._pending = new Map(); // id -> {resolve, reject, timer}
     this._seq = 0;
     this._restarts = 0;
@@ -159,12 +161,11 @@ class EcloudEngine extends (require('events').EventEmitter) {
    */
   async start() {
     if (this._state === EngineState.READY) return this.health();
-    if (this._state === EngineState.STARTING) {
-      await this._awaitReadyEvent();
-      return this.health();
-    }
+    if (this._startPromise) return this._startPromise;
 
+    this._stopping = false;
     this._state = EngineState.STARTING;
+    const runStart = async () => {
     try {
       // 解释器解析：构造函数里传入的 pythonPath（显式指定 / 测试注入）作为第一候选，
       // 其余平台候选兜底；全部不可用 ⇒ 明确失败（带根治指引），不 spawn。
@@ -187,12 +188,27 @@ class EcloudEngine extends (require('events').EventEmitter) {
         }
       }
 
+      if (this._stopping) {
+        this._state = EngineState.STOPPED;
+        throw new Error('侧车启动过程中已收到停止指令');
+      }
+
       const child = spawn(this._spawnTarget.path, [...this._spawnTarget.args, SIDECAR], {
         cwd: ENGINE_DIR,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, ...this.extraEnv },
+        // 强制 Python stdio 使用 UTF-8（修复 Windows ANSI/GBK 代码页 JSON-Lines 崩溃与乱码）
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', ...this.extraEnv },
       });
       this._proc = child;
+
+      // 捕获异步 stdin EPIPE，防止侧车瞬退时触发未捕获异常
+      if (child.stdin) {
+        child.stdin.on('error', (err) => {
+          if (!this._stopping) {
+            this.onStderr(`[stdin error] ${(err && err.code) || ''} ${(err && err.message) || err}`);
+          }
+        });
+      }
 
       readline.createInterface({ input: child.stdout }).on('line', (line) => this._onLine(line));
       readline.createInterface({ input: child.stderr }).on('line', (line) => {
@@ -209,12 +225,15 @@ class EcloudEngine extends (require('events').EventEmitter) {
       });
 
       child.on('exit', (code, signal) => {
-        this._state = EngineState.EXITED;
+        const intentional = this._stopping;
+        this._state = intentional ? EngineState.STOPPED : EngineState.EXITED;
         this._lastExit = { code, signal, error: '', at: Date.now() };
-        this._proc = null;
-        // 🔴 退出绝不静默：立即让所有在途请求失败，平台据此标记「引擎离线」
+        if (this._proc === child) this._proc = null;
+        // 🔴 非主动退出绝不静默：立即让所有在途请求失败，平台据此标记「引擎离线」
         this._failAllPending(`侧车已退出 (code=${code}, signal=${signal})`);
-        this.onLog({ level: 'error', platform: 'ecloud', msg: `协议引擎已离线 (code=${code}, signal=${signal})${exitCodeHint(code)}` });
+        if (!intentional) {
+          this.onLog({ level: 'error', platform: 'ecloud', msg: `协议引擎已离线 (code=${code}, signal=${signal})${exitCodeHint(code)}` });
+        }
         this.emit('exit', this.lastExitInfo());
       });
 
@@ -223,7 +242,9 @@ class EcloudEngine extends (require('events').EventEmitter) {
       try {
         health = await this.request('health');
       } catch (e) {
-        this.onLog({ level: 'error', platform: 'ecloud', msg: `协议引擎启动失败: ${e.message}` });
+        if (!this._stopping) {
+          this.onLog({ level: 'error', platform: 'ecloud', msg: `协议引擎启动失败: ${e.message}` });
+        }
         throw e;
       }
 
@@ -236,20 +257,32 @@ class EcloudEngine extends (require('events').EventEmitter) {
       return health;
     } catch (e) {
       // 探测失败 / 建连失败：退出 STARTING 态，让上层退避后还能重试（而不是永久卡死）
-      if (this._state === EngineState.STARTING) this._state = EngineState.EXITED;
+      if (this._state === EngineState.STARTING) this._state = this._stopping ? EngineState.STOPPED : EngineState.EXITED;
       try { if (this._proc) { this._proc.kill(); } } catch (_) { /* 已退出 */ }
       this._proc = null;
+      this.emit('exit', this.lastExitInfo());
       throw e;
     }
+    };
+
+    this._startPromise = runStart().finally(() => {
+      this._startPromise = null;
+    });
+    return this._startPromise;
   }
 
-  /** 等待"就绪"事件（并发启动时用）：就绪或退出，二者先到先算。 */
+  /** 等待"就绪"事件（兼容旧调用方）：清理双监听器防泄漏。 */
   _awaitReadyEvent(timeoutMs = 20000) {
     if (this._state === EngineState.READY) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('侧车启动超时')), timeoutMs);
-      const ok = () => { clearTimeout(t); resolve(); };
-      const bad = () => { clearTimeout(t); reject(new Error('侧车在就绪前退出')); };
+      const cleanup = () => {
+        clearTimeout(t);
+        this.removeListener('ready', ok);
+        this.removeListener('exit', bad);
+      };
+      const t = setTimeout(() => { cleanup(); reject(new Error('侧车启动超时')); }, timeoutMs);
+      const ok = () => { cleanup(); resolve(); };
+      const bad = () => { cleanup(); reject(new Error('侧车在就绪前退出')); };
       this.once('ready', ok);
       this.once('exit', bad);
     });
@@ -321,7 +354,13 @@ class EcloudEngine extends (require('events').EventEmitter) {
       }, this.requestTimeoutMs);
       this._pending.set(id, { resolve, reject, timer });
       try {
-        this._proc.stdin.write(JSON.stringify(payload) + '\n');
+        this._proc.stdin.write(JSON.stringify(payload) + '\n', (writeErr) => {
+          if (writeErr && this._pending.has(id)) {
+            clearTimeout(timer);
+            this._pending.delete(id);
+            reject(writeErr);
+          }
+        });
       } catch (e) {
         clearTimeout(timer);
         this._pending.delete(id);
@@ -344,6 +383,7 @@ class EcloudEngine extends (require('events').EventEmitter) {
 
   /** 优雅退出：先请求 shutdown，超时后强杀。 */
   async stop(force = false) {
+    this._stopping = true;
     const proc = this._proc;
     if (!proc) { this._state = EngineState.STOPPED; return; }
     try {
@@ -357,6 +397,7 @@ class EcloudEngine extends (require('events').EventEmitter) {
     try { proc.stdin.end(); } catch (e) { /* ignore */ }
     if (!proc.killed) {
       const killer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch (e) {} }, 2500);
+      if (killer.unref) killer.unref();
       proc.once('exit', () => clearTimeout(killer));
       try { proc.kill(); } catch (e) { /* ignore */ }
     }

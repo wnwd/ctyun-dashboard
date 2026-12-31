@@ -96,18 +96,74 @@ def _save_unlocked(path: Path) -> None:
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "accounts": accounts,
     }
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    import uuid
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.chmod(str(tmp), 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
 
 
-def _ensure_loaded() -> Path:
+def _acquire_cross_process_lock(path: Path):
+    lock_path = path.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except ImportError:
+        try:
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return fh
+
+
+def _release_cross_process_lock(fh) -> None:
+    if fh is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except ImportError:
+        try:
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
+def _ensure_loaded(force_reload: bool = False) -> Path:
     path = _path()
     global _loaded_path
-    if _loaded_path is None or _loaded_path != path:
+    if force_reload or _loaded_path is None or _loaded_path != path:
         _load_unlocked(path)
     return path
 
@@ -120,23 +176,28 @@ def status(username: str) -> dict[str, Any]:
     """Read-only status for a username."""
     user = normalize_username(username)
     with _lock:
-        _ensure_loaded()
-        now = _now()
-        ts = _prune(list(_state.get(user, [])), now)
-        count = len(ts)
-        locked = count >= MAX_ATTEMPTS
-        unlock_in = 0
-        if locked and ts:
-            unlock_in = max(0, int(ts[0] + WINDOW_SEC - now) + 1)
-        return {
-            "username": user,
-            "count": count,
-            "max_attempts": MAX_ATTEMPTS,
-            "window_sec": WINDOW_SEC,
-            "locked": locked,
-            "unlock_in_sec": unlock_in,
-            "remaining_attempts": max(0, MAX_ATTEMPTS - count),
-        }
+        path = _path()
+        lock_fh = _acquire_cross_process_lock(path)
+        try:
+            _ensure_loaded(force_reload=True)
+            now = _now()
+            ts = _prune(list(_state.get(user, [])), now)
+            count = len(ts)
+            locked = count >= MAX_ATTEMPTS
+            unlock_in = 0
+            if locked and ts:
+                unlock_in = max(0, int(ts[0] + WINDOW_SEC - now) + 1)
+            return {
+                "username": user,
+                "count": count,
+                "max_attempts": MAX_ATTEMPTS,
+                "window_sec": WINDOW_SEC,
+                "locked": locked,
+                "unlock_in_sec": unlock_in,
+                "remaining_attempts": max(0, MAX_ATTEMPTS - count),
+            }
+        finally:
+            _release_cross_process_lock(lock_fh)
 
 
 def check_locked(username: str) -> dict[str, Any] | None:
@@ -170,43 +231,48 @@ def record_attempt(username: str) -> dict[str, Any]:
     if not user:
         return status(user)
     with _lock:
-        path = _ensure_loaded()
-        now = _now()
-        ts = _prune(list(_state.get(user, [])), now)
-        if len(ts) >= MAX_ATTEMPTS:
+        path = _path()
+        lock_fh = _acquire_cross_process_lock(path)
+        try:
+            _ensure_loaded(force_reload=True)
+            now = _now()
+            ts = _prune(list(_state.get(user, [])), now)
+            if len(ts) >= MAX_ATTEMPTS:
+                _state[user] = ts
+                # refresh lock message fields
+                unlock_in = max(0, int(ts[0] + WINDOW_SEC - now) + 1) if ts else 0
+                return {
+                    "username": user,
+                    "count": len(ts),
+                    "max_attempts": MAX_ATTEMPTS,
+                    "window_sec": WINDOW_SEC,
+                    "locked": True,
+                    "unlock_in_sec": unlock_in,
+                    "remaining_attempts": 0,
+                    # this call did NOT record (already at max) — lets guard_login
+                    # block a concurrent attempt that raced past check_locked.
+                    "recorded": False,
+                }
+            ts.append(now)
             _state[user] = ts
-            # refresh lock message fields
-            unlock_in = max(0, int(ts[0] + WINDOW_SEC - now) + 1) if ts else 0
+            try:
+                _save_unlocked(path)
+            except Exception:
+                pass
+            count = len(ts)
+            locked = count >= MAX_ATTEMPTS
+            unlock_in = max(0, int(ts[0] + WINDOW_SEC - now) + 1) if locked else 0
             return {
                 "username": user,
-                "count": len(ts),
+                "count": count,
                 "max_attempts": MAX_ATTEMPTS,
                 "window_sec": WINDOW_SEC,
-                "locked": True,
+                "locked": locked,
                 "unlock_in_sec": unlock_in,
-                "remaining_attempts": 0,
-                # this call did NOT record (already at max) — lets guard_login
-                # block a concurrent attempt that raced past check_locked.
-                "recorded": False,
+                "remaining_attempts": max(0, MAX_ATTEMPTS - count),
             }
-        ts.append(now)
-        _state[user] = ts
-        try:
-            _save_unlocked(path)
-        except Exception:
-            pass
-        count = len(ts)
-        locked = count >= MAX_ATTEMPTS
-        unlock_in = max(0, int(ts[0] + WINDOW_SEC - now) + 1) if locked else 0
-        return {
-            "username": user,
-            "count": count,
-            "max_attempts": MAX_ATTEMPTS,
-            "window_sec": WINDOW_SEC,
-            "locked": locked,
-            "unlock_in_sec": unlock_in,
-            "remaining_attempts": max(0, MAX_ATTEMPTS - count),
-        }
+        finally:
+            _release_cross_process_lock(lock_fh)
 
 
 def guard_login(username: str) -> dict[str, Any] | None:

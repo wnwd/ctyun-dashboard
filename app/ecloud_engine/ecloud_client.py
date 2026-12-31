@@ -69,13 +69,12 @@ def _get_priv():
 
 def rsa_encrypt(plaintext: str) -> str:
     """
-    RSA-1024 PKCS1 分块加密，返回 base64。
-    复刻 cryptoUtil.js rsaEncrypt (line 39-66)。
+    RSA PKCS1 分块加密，返回 base64（按公钥模长动态计算分块大小）。
     """
     key = _get_pub()
     cipher = PKCS1_v1_5.new(key)
     data = plaintext.encode("utf-8")
-    chunk_size = config.RSA_ENCRYPT_CHUNK  # 117
+    chunk_size = max(1, key.size_in_bytes() - 11)
     out = bytearray()
     for i in range(0, len(data), chunk_size):
         out += cipher.encrypt(data[i:i + chunk_size])
@@ -83,21 +82,31 @@ def rsa_encrypt(plaintext: str) -> str:
     return base64.b64encode(bytes(out)).decode("ascii")
 
 
+_RSA_DECRYPT_FAIL = object()
+
+
 def rsa_decrypt(ciphertext_b64: str) -> str:
     """
-    RSA-1024 PKCS1 分块解密 base64 密文，返回 UTF-8 字符串。
-    复刻 cryptoUtil.js rsaDecrypt (line 5-38)。
+    RSA PKCS1 分块解密 base64 密文，返回 UTF-8 字符串。
+    解密块失败或密文长度异常时显式抛出 EcloudError，不再用 b"" 静默截断。
     """
     import base64
     key = _get_priv()
     cipher = PKCS1_v1_5.new(key)
-    ct = base64.b64decode(ciphertext_b64)
-    chunk_size = config.RSA_DECRYPT_CHUNK  # 128
+    try:
+        ct = base64.b64decode(ciphertext_b64)
+    except Exception as e:
+        raise EcloudError("RSA_B64", f"RSA 密文 Base64 解码失败: {e}") from e
+    chunk_size = key.size_in_bytes()
+    if len(ct) == 0 or len(ct) % chunk_size != 0:
+        raise EcloudError("RSA_LEN", f"RSA 密文长度异常 ({len(ct)}B, 块大小 {chunk_size}B)")
     out = bytearray()
     for i in range(0, len(ct), chunk_size):
         block = ct[i:i + chunk_size]
-        # PKCS1_v1_5.decrypt 需要一个 sentinel 用于解密失败时返回
-        out += cipher.decrypt(block, b"")
+        pt = cipher.decrypt(block, _RSA_DECRYPT_FAIL)
+        if pt is _RSA_DECRYPT_FAIL:
+            raise EcloudError("RSA_DEC", "RSA 解密块校验失败（密钥不匹配或密文损坏）")
+        out += pt
     return out.decode("utf-8", errors="replace")
 
 

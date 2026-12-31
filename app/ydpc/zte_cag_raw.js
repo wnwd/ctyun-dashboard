@@ -113,9 +113,14 @@ function keepaliveRawZtecLoop(sock, opts = {}) {
     let dataSent = 0;
     let primeRecv = 0;
     let settled = false;
+    let tickTimer = null;
     const finish = (extra = {}) => {
       if (settled) return;
       settled = true;
+      if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+      sock.removeListener('data', onData);
+      sock.removeListener('error', onError);
+      sock.removeListener('close', onClose);
       resolve({
         hbSent, hbRecv, ok: hbRecv > 0 ? 1 : 0,
         linksSent, dataSent, primeRecv, ...extra
@@ -191,7 +196,7 @@ function keepaliveRawZtecLoop(sock, opts = {}) {
       }
 
       const nextDelay = Math.min(interval * 1000, deadline - now);
-      setTimeout(tick, Math.max(10, nextDelay));
+      tickTimer = setTimeout(tick, Math.max(10, nextDelay));
     };
 
     tick();

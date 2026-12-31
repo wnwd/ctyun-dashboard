@@ -245,6 +245,10 @@ class EcloudClient {
    */
   async ensureSession() {
     if (this._sessionReady) return true;
+    // 并发合并锁：避免冷启动时双路 refreshDesktops 同时发出 login.begin 消耗限流额度
+    if (this._ensureSessionPromise) return this._ensureSessionPromise;
+
+    this._ensureSessionPromise = (async () => {
     await this.startEngine();
 
     // 1) 尝试恢复（不含密码，避免 Node 每次重启都打一次登录接口）
@@ -253,7 +257,8 @@ class EcloudClient {
         { username: this.account.user, deviceUid: this.ensureDeviceUid() }, this.sessionId);
       if (r && r.restored) {
         this._sessionReady = true;
-        this._lastTokenRefreshAt = Date.now(); // 恢复即视为新鲜（真实年龄未知，401 路径兜底）
+        const savedAtMs = r.savedAt ? Number(r.savedAt) * 1000 : 0;
+        this._lastTokenRefreshAt = savedAtMs > 0 ? savedAtMs : Date.now();
         this.metrics.sessionSource = 'restored';
         this.metrics.needsInteractiveLogin = false;
         this._log('会话已从本地 token 恢复（免重复登录）', 'info');
@@ -290,6 +295,10 @@ class EcloudClient {
     this.metrics.needsInteractiveLogin = false;
     this._log(`❌ 登录失败: ${(r && r.error) || status || '未知错误'}`, 'error');
     throw new Error(`登录失败: ${(r && r.error) || status || '未知错误'}`);
+    })().finally(() => {
+      this._ensureSessionPromise = null;
+    });
+    return this._ensureSessionPromise;
   }
 
   /** 交互式登录（供 API/UI 调用）：返回结构化结果，不做任何"猜成功" */
@@ -299,6 +308,8 @@ class EcloudClient {
       const r = await this.engine.loginBegin(this.sessionId, this._loginParams());
       if (r && r.status === 'success') {
         this._sessionReady = true;
+        this._lastTokenRefreshAt = Date.now();
+        this._reloginNotBefore = 0;
         this.metrics.sessionSource = 'login';
         this.metrics.needsInteractiveLogin = false;
         this._log('✅ 面板登录成功', 'success');
@@ -312,6 +323,8 @@ class EcloudClient {
     });
     if (r && r.status === 'success') {
       this._sessionReady = true;
+      this._lastTokenRefreshAt = Date.now();
+      this._reloginNotBefore = 0;
       this.metrics.sessionSource = 'login';
       this.metrics.needsInteractiveLogin = false;
       this._log('✅ 短信验证通过，登录成功', 'success');
@@ -520,7 +533,16 @@ class EcloudClient {
         this._log(`[${desktop.machineName || desktop.instanceId}] L2 报告 token 失效，请求重登`, 'warning');
         try {
           const rr = await this.engine.request('session.relogin', this._loginParams(), this.sessionId);
-          if (rr && rr.relogged) { this.metrics.l1.relogins += 1; this._lastTokenRefreshAt = Date.now(); }
+          if (rr && rr.relogged) {
+            this.metrics.l1.relogins += 1;
+            this._lastTokenRefreshAt = Date.now();
+          } else if (rr && rr.needInteractive) {
+            this._lastTokenRefreshAt = 0;
+            this.metrics.needsInteractiveLogin = true;
+            this._log(`L2 重登需要短信验证（${rr.status}），请在面板完成登录后恢复自动保活`, 'error');
+          } else if (rr && rr.skipped === 'cooldown' && rr.nextInSec) {
+            this._reloginNotBefore = Date.now() + Number(rr.nextInSec) * 1000;
+          }
         } catch (e) { this._log(`L2 重登请求失败: ${e.message}`, 'error'); }
       }
     }
@@ -551,13 +573,21 @@ class EcloudClient {
     const msg = (r && r.message) || `已下发${opCn}指令，平台已受理`;
     this._log(`[${d.machineName || d.instanceId}] ✅ 已下发【${opCn}】指令，平台已受理（operate=${operate}）`, 'success');
     this._recordDesktopAction(d.instanceId, `✅ 已下发${opCn}指令（待平台生效）`, 'ok');
-    // 状态落地需要数秒到数十秒：推迟刷新，让状态徽章与日志同步
-    setTimeout(() => this.refreshDesktops().catch(() => {}), operate === 'available' ? 15000 : 8000);
+    // 状态落地需要数秒到数十秒：推迟刷新（纳入可清理定时器表，停机/删号后不再拉起已停止侧车）
+    this._powerRefreshTimers = this._powerRefreshTimers || new Set();
+    const refreshTimer = setTimeout(() => {
+      this._powerRefreshTimers.delete(refreshTimer);
+      if (this._stopped) return;
+      this.refreshDesktops().catch(() => {});
+    }, operate === 'available' ? 15000 : 8000);
+    if (refreshTimer.unref) refreshTimer.unref();
+    this._powerRefreshTimers.add(refreshTimer);
     return { success: true, message: msg, operate };
   }
 
   /** 供 API 手动触发一次完整保活（与自动 tick 走同一条代码路径） */
   async runKeepAliveOnce() {
+    await this.ensureSession();
     const out = { l1: null, l2: [] };
     const g1 = this.resolveTask('ecloudL1AccountKeep');
     if (g1.enabled) out.l1 = await this.keepaliveL1();
@@ -632,23 +662,47 @@ class EcloudClient {
           await this.startEngine();
         }
 
+        // 若当前已标记需要人工短信登录，暂停后台自动续期与重登，避免每 20s 刷屏告警
+        if (this.metrics.needsInteractiveLogin) {
+          this.metrics.status = 'needs_login';
+          this._scheduleNext(runCycle);
+          return;
+        }
+
+        // 侧车重启后 _SESSIONS 为空，必须先 ensureSession() 恢复本地会话，否则所有 L1/L2/relogin 都会报“会话不存在”
+        if (!this._sessionReady) {
+          await this.ensureSession();
+        }
+
         // 凭证主动续期（2026-09-27：平台 accessToken 约 30 分钟有效，真机统计 92/111 次 401
         // 间隔精确 30.5 分钟）。提前 ~5 分钟静默刷新，密码登录频率与原先完全相同，
         // 但不让"过期后的第一个调用"再吃 401。失败不阻断，回落为原有的 401 触发重登。
-        if (this._lastTokenRefreshAt && Date.now() - this._lastTokenRefreshAt >= ECLOUD_TOKEN_REFRESH_MS) {
+        if (
+          this._lastTokenRefreshAt &&
+          Date.now() - this._lastTokenRefreshAt >= ECLOUD_TOKEN_REFRESH_MS &&
+          (!this._reloginNotBefore || Date.now() >= this._reloginNotBefore)
+        ) {
           try {
             const rr = await this.engine.request('session.relogin',
               { ...this._loginParams(), quiet: true }, this.sessionId);
             if (rr && rr.relogged) {
               this._lastTokenRefreshAt = Date.now();
+              this._reloginNotBefore = 0;
               this._log('🔁 凭证已按周期静默续期（平台 accessToken 约 30 分钟有效，提前续期避免 401）', 'info');
             } else if (rr && rr.skipped === 'cooldown') {
-              // 冷却期内不强行重登（防短信轰炸）；不推进时间戳，下一 tick 再试
+              // 冷却期内记录解锁时间，避免每 20s 反复打扰侧车产生刷屏警告
+              const waitSec = Math.max(30, Number(rr.nextInSec) || 120);
+              this._reloginNotBefore = Date.now() + waitSec * 1000;
             } else if (rr && rr.needInteractive) {
+              this._lastTokenRefreshAt = 0;
               this.metrics.needsInteractiveLogin = true;
               this._log(`凭证续期需要短信验证（${rr.status}），请在面板完成登录后再恢复自动保活`, 'error');
+            } else {
+              // 其它未成功分支退避 5 分钟后再试，避免每 20s 循环重登
+              this._reloginNotBefore = Date.now() + 5 * 60 * 1000;
             }
           } catch (e) {
+            this._reloginNotBefore = Date.now() + 5 * 60 * 1000;
             this._log(`凭证周期续期失败（将回落为 401 触发重登）: ${e.message}`, 'warning');
           }
         }
@@ -832,7 +886,12 @@ class EcloudClient {
 
   /** 进程退出路径：优雅停侧车 */
   async stop(force = false) {
+    this._stopped = true;
     this.stopKeepAliveWorker();
+    if (this._powerRefreshTimers) {
+      for (const t of this._powerRefreshTimers) clearTimeout(t);
+      this._powerRefreshTimers.clear();
+    }
     try { await this.engine.stop(force); } catch (e) { /* 退出路径不抛 */ }
   }
 }

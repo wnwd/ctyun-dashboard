@@ -135,6 +135,11 @@ class DesktopSession:
             self.last_error_code = e.code
             self.last_error_token_expired = _is_token_expired(e)
             log.warning("desktopUptime 失败: %s", e)
+        except Exception as e:
+            self.last_error = f"[NET] {type(e).__name__}: {e}"
+            self.last_error_code = "NET"
+            self.last_error_token_expired = False
+            log.warning("desktopUptime 网络异常: %s", e)
         # ── 静默会话侧信号（2026-09-27 用户要求：默认执行、UI 不显示、日志不显示）──────────
         # 目的：把保活信号从"查询时长"扩展到"会话在场"（两类信号见方法注释）。
         # 纪律：① 绝不写日志、绝不进 metrics/UI；② 任何失败一律吞掉，绝不影响本方法返回值；
@@ -190,12 +195,14 @@ class DesktopSession:
 
 
 def _is_token_expired(err: EcloudError) -> bool:
+    if str(getattr(err, "code", "") or "") == "401":
+        return True
     # 与 keepalive._is_token_expired 对齐：去掉过宽的 "access"（会误伤 accessKey /
     # access denied / "no access to desktop" 等【非】token 错误）。拿不到在线时长时，
     # 只有真正的 token 失效才应触发密码重登；桌面关机/instanceId 无效/瞬时错误绝不重登，
     # 否则会白白多打一次 /login/verify（在设备信任被撤销的账号上还可能引发短信）。
     msg = (err.message or "").lower()
-    hints = ["token", "登录失效", "未登录", "请重新登录", "授权", "过期"]
+    hints = ["token", "unauthorized", "登录失效", "未登录", "请重新登录", "授权", "过期"]
     return any(h.lower() in msg for h in hints)
 
 

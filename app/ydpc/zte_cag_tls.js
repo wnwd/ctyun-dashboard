@@ -315,9 +315,14 @@ class CagMuxLink {
     }
   }
 
-  /** 由 mux 读循环调用 */
+  /** 由 mux 读循环调用（对无人消费的活跃子通道设置 2MB 缓冲上限，防 O(N^2) CPU 与内存泄漏） */
   _pushPayload(payload) {
     if (this._closed) return;
+    if (this._waiters.length === 0 && this._rbuf.length + payload.length > 2 * 1024 * 1024) {
+      // 无人读取的子通道（如 display/audio 推送）直接丢弃积压旧字节，防止 15 分钟切片期间 OOM
+      this._rbuf = payload.length > 2 * 1024 * 1024 ? Buffer.alloc(0) : payload;
+      return;
+    }
     this._rbuf = this._rbuf.length === 0 ? payload : Buffer.concat([this._rbuf, payload]);
     this._pump();
   }
@@ -555,13 +560,15 @@ class RawState {
    */
   async readMessage(link, timeoutMs) {
     let head = await link.readExact(6, timeoutMs);
+    // 已消费 6B 消息头后，同一帧剩余字节使用至少 3s 超时，避免广域网分片延迟 (>47ms) 触发流帧错位
+    const bodyTimeoutMs = Math.max(timeoutMs || 0, 3000);
     let msgType = head.readUInt16LE(0);
     let size = head.readUInt32LE(2);
     let hasZtePrefix = false;
     if (size === 0) {
       const serial = head.readUInt32LE(0);
-      await link.readExact(2, timeoutMs);          // 前缀剩余 2B
-      head = await link.readExact(6, timeoutMs);
+      await link.readExact(2, bodyTimeoutMs);          // 前缀剩余 2B
+      head = await link.readExact(6, bodyTimeoutMs);
       msgType = head.readUInt16LE(0);
       size = head.readUInt32LE(2);
       this.lastSerial = serial;
@@ -569,7 +576,7 @@ class RawState {
       hasZtePrefix = true;
     }
     if (size > RAW_MSG_MAX) throw new Error(`raw SPICE 消息体过大：${size}`);
-    const payload = size > 0 ? await link.readExact(size, timeoutMs) : Buffer.alloc(0);
+    const payload = size > 0 ? await link.readExact(size, bodyTimeoutMs) : Buffer.alloc(0);
     if (hasZtePrefix && typeof link.takeReadBufferN === 'function') {
       this.lastSuffix = link.takeReadBufferN(5) || Buffer.alloc(0);
     }
@@ -879,8 +886,15 @@ async function keepaliveRawSpiceLoop(mainLink, opts = {}) {
  * 字节流弄脏了，同一 socket 重试必然失败。所以降级实现为**整条重新拨号**
  * （见 dialCagTcpTls），本函数只负责"这一次要严格还是要放宽"。
  */
-function upgradeToTls(socket, { host, allowInsecure, onLog }) {
+function upgradeToTls(socket, { host, allowInsecure, onLog, timeoutMs = 15000 }) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tlsTimer);
+      fn(val);
+    };
     const options = {
       socket,
       servername: undefined,       // 内网 IP 端点，无 SNI 可用
@@ -890,12 +904,20 @@ function upgradeToTls(socket, { host, allowInsecure, onLog }) {
       // 仅由受控降级路径传入 true；严格路径下这一行不会被执行。
       options.rejectUnauthorized = false;
     }
-    const stream = tls.connect(options, () => resolve(stream));
+    const stream = tls.connect(options, () => finish(resolve, stream));
+    const tlsTimer = setTimeout(() => {
+      try { stream.destroy(); } catch (e) {}
+      try { socket.destroy(); } catch (e) {}
+      finish(reject, new Error(`TLS 握手超时（${host}, ${timeoutMs}ms）`));
+    }, timeoutMs);
     stream.once('error', (err) => {
       if (typeof onLog === 'function' && allowInsecure === false) {
-        onLog(`TLS 握手失败（${host}）：${(err && err.code) || (err && err.message) || err}`, 'warning');
+        onLog('CAGTLS', `TLS 握手失败（${host}）：${(err && err.code) || (err && err.message) || err}`, 'warning');
       }
-      reject(err);
+      finish(reject, err);
+    });
+    stream.once('close', () => {
+      finish(reject, new Error(`TLS 握手期间连接关闭（${host}）`));
     });
   });
 }
@@ -979,7 +1001,7 @@ function dialCagTcpTlsOnce(opts, allowInsecure) {
       sock.setTimeout(0);
       log(`auth 通过（conv=${conv}），升级 TLS（${allowInsecure ? '受控降级：已放宽校验' : '严格校验先行'}）`);
 
-      upgradeToTls(sock, { host: outerHost, allowInsecure, onLog: opts.onLog })
+      upgradeToTls(sock, { host: outerHost, allowInsecure, onLog: opts.onLog, timeoutMs })
         .then((stream) => done(resolve, { socket: stream, conv }))
         .catch((err) => {
           try { sock.destroy(); } catch (e) { /* 已断开 */ }

@@ -139,27 +139,107 @@ def _new_http(device_uid: str) -> "EcloudHttpUtil":
 
 
 # --------------------------------------------------------------------------
-# 会话落盘（免重复登录）—— 只写非敏感字段
+# 会话落盘（免重复登录）—— 跨进程文件锁 + 读改写合并 + 唯一临时文件 + 0600 权限
+# 修复多账号并发侧车互相覆盖 sessions.json 与争抢固定 .tmp 文件的问题
 # --------------------------------------------------------------------------
-def _persist_sessions() -> None:
+def _acquire_file_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_path, "a+", encoding="utf-8")
     try:
-        data: dict[str, dict] = {}
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+    except ImportError:
+        try:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return f
+
+
+def _release_file_lock(f) -> None:
+    if f is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except ImportError:
+        try:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        f.close()
+    except Exception:
+        pass
+
+
+def _write_json_atomic_private(target: Path, data: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        try:
+            os.chmod(str(tmp), 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _persist_sessions(removed_sid: str | None = None) -> None:
+    lock_fh = None
+    try:
+        lock_fh = _acquire_file_lock(_SESSION_FILE.with_suffix(".lock"))
+        # 先读磁盘已有记录，只合并当前进程的 sessionId，绝不覆盖其它侧车账号的会话
+        disk_data: dict[str, dict] = {}
+        try:
+            loaded = json.loads(_SESSION_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                disk_data = loaded
+        except FileNotFoundError:
+            disk_data = {}
+        except Exception:
+            disk_data = {}
+
+        if removed_sid:
+            disk_data.pop(removed_sid, None)
+
         for sid, s in _SESSIONS.items():
             if not s.get("accessToken"):
                 continue
-            data[sid] = {
+            disk_data[sid] = {
                 "username": s.get("username") or "",
                 "deviceUid": s.get("deviceUid") or "",
                 "mobile": s.get("mobile") or "",
                 "accessToken": s.get("accessToken") or "",
                 "savedAt": int(time.time()),
             }
-        _SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _SESSION_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, _SESSION_FILE)
+        _write_json_atomic_private(_SESSION_FILE, disk_data)
     except Exception as e:  # 落盘失败不影响本次运行，但必须留证
         _emit_log("warn", f"会话落盘失败（不影响运行）: {type(e).__name__}: {e}")
+    finally:
+        _release_file_lock(lock_fh)
 
 
 def _load_persisted() -> dict:
@@ -224,7 +304,9 @@ def op_login_begin(params: dict) -> dict:
     status = r.get("status")
 
     sess = {
-        "http": http, "username": username, "password": password,
+        "http": http, "username": username,
+        # 仅在需要二次认证待完成时暂存密码，登录成功立即清空内存明文密码
+        "password": "" if status == login_mod.LoginResult.SUCCESS else password,
         "deviceUid": device_uid, "mobile": r.get("mobile") or "",
         "loginCode": r.get("login_code"), "status": status,
         "accessToken": http.access_token, "updatedAt": time.time(),
@@ -287,6 +369,7 @@ def op_login_sms(params: dict) -> dict:
     if r.get("status") == login_mod.LoginResult.SUCCESS:
         s["accessToken"] = http.access_token
         s["status"] = r.get("status")
+        s["password"] = ""
         _persist_sessions()
     s["updatedAt"] = time.time()
     return {
@@ -325,7 +408,7 @@ def op_session_restore(params: dict) -> dict:
         "restoredAt": time.time(),
     }
     _emit_log("info", "已从本地保存的 token 恢复会话（免重复登录）")
-    return {"restored": True, "accessToken": saved["accessToken"]}
+    return {"restored": True, "accessToken": saved["accessToken"], "savedAt": int(saved.get("savedAt") or 0)}
 
 
 def op_session_relogin(params: dict) -> dict:
@@ -347,16 +430,18 @@ def op_session_relogin(params: dict) -> dict:
         _emit_log("error", "重登缺少账号或密码（Node 每次都必须提供）")
         return {"relogged": False, "skipped": "no_credentials"}
 
-    # 记账 + 冷却打点必须在真正发请求之前落定，异常路径也不会漏记
+    # 冷却打点必须在真正发请求之前落定，异常路径也不会漏记；
+    # 静默主动续期 (quiet=True) 已受 20 分钟 _RELOGIN_COOLDOWN_SEC 保护，不消耗交互登录限流配额。
     s["reloginAt"] = now
-    rate_limit_mod.record_attempt(username)
+    if not params.get("quiet"):
+        rate_limit_mod.record_attempt(username)
 
     http = _new_http(device_uid)
     r = login_mod.login_with_password(http, username, password)
     status = r.get("status")
     if status == login_mod.LoginResult.SUCCESS:
         s.update({
-            "http": http, "username": username, "password": password,
+            "http": http, "username": username, "password": "",
             "deviceUid": device_uid, "accessToken": http.access_token,
             "status": status, "updatedAt": time.time(),
         })
@@ -558,7 +643,7 @@ def op_logout(params: dict) -> dict:
         except Exception as e:  # 登出失败不影响本地清理
             _emit_log("warn", f"登出时出错（已忽略）: {type(e).__name__}: {e}")
     if s:
-        _persist_sessions()
+        _persist_sessions(removed_sid=sid)
     return {"cleared": bool(s)}
 
 
@@ -581,6 +666,14 @@ _OPS = {
 # 主循环
 # --------------------------------------------------------------------------
 def main() -> int:
+    # 强制 stdio 使用 UTF-8（修复 Windows ANSI/GBK 代码页下 JSON-Lines 输出崩溃或乱码）
+    try:
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8")
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     _emit_log("info", f"移动公众协议侧车启动 (protocol v{PROTOCOL_VERSION}, pid={os.getpid()})")
     if _IMPORT_ERR:
         _emit_log("error", f"内核导入失败: {_IMPORT_ERR}")

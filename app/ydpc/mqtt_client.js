@@ -161,20 +161,34 @@ class MqttKeepAliveClient {
                 if (!isResolved) {
                   isResolved = true;
                   clearTimeout(timeout);
+                  this.disconnect();
                   reject(new Error(`MQTT 认证被拒绝: ${errReason}`));
                 }
               }
             }
           }
 
-          // 处理 PINGRESP (0xD0, 0x00)
+          // 解析剩余 MQTT 控制包：按剩余长度推进缓冲，避免非 PINGRESP（如 PUBLISH）永久卡死并导致 recvBuf 内存泄漏
           while (recvBuf.length >= 2) {
-            if (recvBuf[0] === 0xD0 && recvBuf[1] === 0x00) {
-              this.lastPongTime = Date.now();
-              recvBuf = recvBuf.subarray(2);
-            } else {
-              break;
+            const pktType = recvBuf[0];
+            let multiplier = 1;
+            let remLen = 0;
+            let idx = 1;
+            let incomplete = false;
+            while (true) {
+              if (idx >= recvBuf.length) { incomplete = true; break; }
+              const byte = recvBuf[idx++];
+              remLen += (byte & 0x7f) * multiplier;
+              if ((byte & 0x80) === 0) break;
+              multiplier *= 128;
+              if (multiplier > 128 * 128 * 128) { recvBuf = Buffer.alloc(0); incomplete = true; break; }
             }
+            if (incomplete || recvBuf.length < idx + remLen) break;
+            if (pktType === 0xD0 && remLen === 0) {
+              this.lastPongTime = Date.now();
+              this._missedPongs = 0;
+            }
+            recvBuf = recvBuf.subarray(idx + remLen);
           }
         });
 
@@ -188,10 +202,15 @@ class MqttKeepAliveClient {
         });
 
         this.socket.on('close', () => {
+          clearTimeout(timeout);
           this.isConnected = false;
           if (this.pingTimer) {
             clearInterval(this.pingTimer);
             this.pingTimer = null;
+          }
+          if (!isResolved) {
+            isResolved = true;
+            reject(new Error('MQTT 连接在完成握手前被关闭'));
           }
           if (!this.isClosedManually) {
             this.onLog('MQTT', 'MQTT 连接已断开', 'info');
@@ -213,10 +232,20 @@ class MqttKeepAliveClient {
    */
   startPingLoop() {
     if (this.pingTimer) clearInterval(this.pingTimer);
+    this._missedPongs = 0;
     const intervalMs = Math.max(10, Math.floor(this.keepAliveSeconds * 0.75)) * 1000;
 
     this.pingTimer = setInterval(() => {
       if (this.isConnected && this.socket && !this.socket.destroyed) {
+        if (this.lastPingTime > 0 && this.lastPongTime < this.lastPingTime) {
+          this._missedPongs = (this._missedPongs || 0) + 1;
+          if (this._missedPongs >= 2) {
+            this.onLog('MQTT', '连续 2 次未收到 PINGRESP，判定半开僵尸连接并主动重连', 'warning');
+            this.disconnect();
+            this.isClosedManually = false;
+            return;
+          }
+        }
         try {
           this.lastPingTime = Date.now();
           this.socket.write(buildMqttPingReqPacket());
