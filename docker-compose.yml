@@ -1,7 +1,6 @@
 services:
   ctyun-dashboard:
-    build: .
-    image: ctyun-dashboard:latest
+    image: wnwd/ctyun-dashboard:latest # Docker Hub 官方镜像（备选 GHCR: ghcr.io/wnwd/ctyun-dashboard:latest）
     container_name: ctyun-dashboard
     restart: unless-stopped
     security_opt:

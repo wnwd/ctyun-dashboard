@@ -68,7 +68,7 @@
 
 1. **下载或克隆本项目**：
    ```bash
-   git clone https://github.com/muyicn/ctyun-dashboard.git
+   git clone https://github.com/wnwd/ctyun-dashboard.git
    cd ctyun-dashboard
    ```
 2. **直接双击运行 `start_dashboard.bat`**：
@@ -89,7 +89,7 @@ docker run -d \
   -p 8571:8571 \
   -v $(pwd)/data:/app/data \
   --restart unless-stopped \
-  learycn/ctyun-dashboard:latest
+  wnwd/ctyun-dashboard:latest
 ```
 
 或使用 GitHub Packages (GHCR) 镜像：
@@ -99,25 +99,28 @@ docker run -d \
   -p 8571:8571 \
   -v $(pwd)/data:/app/data \
   --restart unless-stopped \
-  ghcr.io/muyicn/ctyun-dashboard:latest
+  ghcr.io/wnwd/ctyun-dashboard:latest
 ```
 
 #### 2. 使用 `docker-compose.yml` 部署：
-在任意目录下创建 `docker-compose.yml`：
+在任意目录下创建 `docker-compose.yml`（或直接使用仓库根目录的 `docker-compose.yml`）：
 ```yaml
-version: '3.8'
-
 services:
   ctyun-dashboard:
-    image: learycn/ctyun-dashboard:latest # 或 ghcr.io/muyicn/ctyun-dashboard:latest
+    image: wnwd/ctyun-dashboard:latest # 或 ghcr.io/wnwd/ctyun-dashboard:latest
     container_name: ctyun-dashboard
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "8571:8571"
     environment:
       - TZ=Asia/Shanghai
       - PORT=8571
       - CTYUN_DATA_DIR=/app/data
+      # - CTYUN_ADMIN_PASSWORD=your-strong-password
     volumes:
       - ./data:/app/data
 ```
@@ -150,11 +153,12 @@ docker compose up -d
 ### 方式三：从源码直接构建运行
 
 ```bash
-git clone https://github.com/muyicn/ctyun-dashboard.git
+git clone https://github.com/wnwd/ctyun-dashboard.git
 cd ctyun-dashboard
 
-# 使用 Docker Compose 本地构建
-docker compose up -d --build
+# 使用 Dockerfile 本地构建
+docker build -t wnwd/ctyun-dashboard:local .
+docker run -d --name ctyun-dashboard -p 8571:8571 -v $(pwd)/data:/app/data wnwd/ctyun-dashboard:local
 
 # 或者使用 Node.js 直接运行 (Node.js >= 18)
 npm ci --omit=dev

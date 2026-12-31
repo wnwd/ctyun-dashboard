@@ -68,7 +68,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 1. 登录 GitHub Packages (GHCR)
+      # 1. 登录 GitHub Container Registry (GHCR)
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -76,35 +76,40 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 2. 登录 Docker Hub (默认 learycn，支持通过 DOCKERHUB_USERNAME 覆盖)
-      - name: Log in to Docker Hub
-        id: dockerhub-login
-        continue-on-error: true
+      # 2. 登录 Docker Hub（使用组织预置的 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN）
+      - name: Verify Docker Hub secrets
         env:
-          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME || 'learycn' }}
-          DOCKER_PASS: ${{ secrets.LEARYCN || secrets.DOCKERHUB_TOKEN || secrets.DOCKER_PASSWORD }}
-        if: env.DOCKER_PASS != ''
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKER_USER" ] || [ -z "$DOCKER_PASS" ]; then
+            echo "::error::缺少组织 Secrets: DOCKERHUB_USERNAME 或 DOCKERHUB_TOKEN"
+            exit 1
+          fi
+
+      - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
-          username: ${{ env.DOCKER_USER }}
-          password: ${{ env.DOCKER_PASS }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 3. 动态配置镜像目标列表
+      # 3. 构造双平台推送目标（全小写归一化，同时发布到 GHCR 与 Docker Hub）
       - name: Determine Docker images
         id: image-targets
         env:
-          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME || 'learycn' }}
+          GH_REPO: ${{ github.repository }}
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
-          IMAGES="ghcr.io/${{ github.repository }}"
-          if [ "${{ steps.dockerhub-login.outcome }}" = "success" ]; then
-            IMAGES="${IMAGES}
-          ${DOCKER_USER}/ctyun-dashboard"
-          fi
-          echo "images<<EOF" >> $GITHUB_OUTPUT
-          echo "$IMAGES" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          GHCR_IMAGE="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+          DOCKERHUB_IMAGE="$(echo "$DOCKER_USER" | tr '[:upper:]' '[:lower:]')/ctyun-dashboard"
+          {
+            echo "images<<EOF"
+            echo "$GHCR_IMAGE"
+            echo "$DOCKERHUB_IMAGE"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
-      # 4. 提取镜像元数据与多架构标签（仅默认分支或正式 semver 才更新 :latest）
+      # 4. 提取镜像元数据与多架构标签（仅默认分支才更新 :latest）
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -114,14 +119,17 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
             type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
 
-      # 5. 构建多架构镜像 (linux/amd64, linux/arm64) 并推送
+      # 5. 构建多架构镜像 (linux/amd64, linux/arm64) 并同步推送至 GHCR 与 Docker Hub
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
