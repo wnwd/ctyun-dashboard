@@ -14,6 +14,11 @@ const ROOT = path.resolve(__dirname, '..');
 
 const FILES = [
   'server.js',
+  'app/server/security.js',
+  'app/server/storage.js',
+  'app/server/notifier.js',
+  'app/server/ctyun_client.js',
+  'app/server/qr_svg.js',
   'app/auth_manager.js',
   'app/ctyun_encryption.js',
   'app/persist_log.js',

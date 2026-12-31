@@ -55,7 +55,7 @@ const stripLineComments = (code) =>
     })
     .join('\n');
 
-const server = read('server.js');
+const server = read('server.js') + '\n' + read('app/server/ctyun_client.js');
 const scheduler = read('app/tasks/scheduler.js');
 const native = read('app/tasks/native_tasks.js');
 

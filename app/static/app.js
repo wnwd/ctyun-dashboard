@@ -2370,16 +2370,15 @@ async function loadQrCodeForModal() {
   try {
     const res = await authFetch("/api/account/qrcode/generate", { method: "POST" });
     const data = await res.json();
-    if (res.ok && data.success && data.qrUrl) {
+    if (res.ok && data.success && data.qrDataUrl) {
       currentQrCodeId = data.qrCodeId;
-      // 使用快速 QR 渲染引擎
-      const qrApiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(data.qrUrl)}`;
+      // 使用后端纯本地生成的 ISO/IEC 18004 SVG 二维码，绝不把实时授权 qrUrl 外发给任何第三方服务
       if (imgEl) {
-        imgEl.src = qrApiUrl;
         imgEl.onload = () => {
           imgEl.style.display = "block";
           if (loadingEl) loadingEl.style.display = "none";
         };
+        imgEl.src = data.qrDataUrl;
       }
 
       // 启动 2 秒轮询看门狗 (每次轮询动态读取用户实时填写的账号备注名与目标重登账号ID)
@@ -3869,7 +3868,7 @@ async function launchWebDesktop(accId, targetDesktopId = '') {
 
     const token = currentAuthToken || localStorage.getItem('ctyun_auth_token') || sessionStorage.getItem('ctyun_auth_token') || '';
     const directViewParam = targetDesktopId ? `&desktopId=${encodeURIComponent(targetDesktopId)}` : '';
-    const launchUrl = data.directViewUrl || `/desktop-view?accId=${accId}&token=${encodeURIComponent(token)}${directViewParam}`;
+    const launchUrl = data.directViewUrl || `/desktop-view?accId=${encodeURIComponent(accId)}${directViewParam}`;
 
     // 智能设备检测：手机/移动端 (屏幕宽度 <= 768 或触屏移动设备)
     const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) || window.innerWidth <= 768;
@@ -4951,9 +4950,15 @@ async function submitChangeUsername() {
 }
 
 async function submitChangePassword() {
+  const oldEl = document.getElementById("old-user-pwd");
+  const oldPassword = oldEl ? oldEl.value.trim() : "";
   const p1 = document.getElementById("new-user-pwd").value.trim();
   const p2 = document.getElementById("confirm-user-pwd").value.trim();
 
+  if (!oldPassword) {
+    showToast("请输入当前密码", "error");
+    return;
+  }
   if (!p1 || p1.length < 5) {
     showToast("新密码长度不能少于5位", "error");
     return;
@@ -4967,10 +4972,13 @@ async function submitChangePassword() {
     const res = await authFetch("/api/auth/change-password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ newPassword: p1 })
+      body: JSON.stringify({ oldPassword, newPassword: p1 })
     });
     const data = await res.json();
     if (res.ok && data.success) {
+      if (oldEl) oldEl.value = "";
+      document.getElementById("new-user-pwd").value = "";
+      document.getElementById("confirm-user-pwd").value = "";
       showToast("密码修改成功，请牢记新密码！", "success");
       closeModal("change-pwd-modal");
     } else {

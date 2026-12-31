@@ -41,7 +41,7 @@ const MUTATIONS = [
   {
     id: 'M2',
     name: '暗线A/原始直读：保活闸门退回 d.keepaliveEnabled === false',
-    file: 'server.js',
+    file: 'app/server/ctyun_client.js',
     from: "if (!this.resolveTask('keepAlive', d).enabled) continue; // 统一入口：账号级/(该机)独立保活开关",
     to: "if (d.keepaliveEnabled === false) continue;",
     replaceAll: false,
