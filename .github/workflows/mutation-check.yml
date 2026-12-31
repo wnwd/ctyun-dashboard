@@ -1,0 +1,40 @@
+name: Mutation Check (121 Invariants)
+
+on:
+  schedule:
+    # 每周日 UTC 03:00（北京时间 11:00）全量运行 121 项历史 Bug 变异验证
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+jobs:
+  mutation-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Set up Python (sidecar runtime)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'app/ecloud_engine/requirements.txt'
+
+      - name: Install sidecar dependencies
+        run: pip install -r app/ecloud_engine/requirements.txt
+
+      - name: Run full mutation suite (121 mutations)
+        run: npm run test:mutation
