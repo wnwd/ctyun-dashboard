@@ -43,12 +43,31 @@ process.on('exit', (code) => {
     appendLog('System', `⚠️ 主进程即将退出 (code=${code})${code === 0 ? '' : ' —— 非零退出码，请对照上一条异常/信号日志'}`, code === 0 ? 'warning' : 'error');
   } catch (e) { /* 退出路径尽力而为 */ }
 });
+function stopAllClientsForShutdown() {
+  try {
+    if (typeof clientInstances !== 'undefined' && clientInstances) {
+      for (const [, client] of clientInstances.entries()) {
+        try {
+          if (typeof client.stop === 'function') client.stop();
+          else if (typeof client.stopKeepAliveWorker === 'function') client.stopKeepAliveWorker();
+        } catch (e) {}
+      }
+    }
+    if (typeof pendingEcloudLogins !== 'undefined' && pendingEcloudLogins) {
+      for (const [, entry] of pendingEcloudLogins.entries()) {
+        try { if (entry && entry.client && typeof entry.client.stop === 'function') entry.client.stop(); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
 process.on('SIGINT', () => {
   try { appendLog('System', '收到 SIGINT (Ctrl+C)，主进程即将退出', 'warning'); } catch (e) { /* 同上 */ }
+  stopAllClientsForShutdown();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   try { appendLog('System', '收到 SIGTERM，主进程即将退出', 'warning'); } catch (e) { /* 同上 */ }
+  stopAllClientsForShutdown();
   process.exit(0);
 });
 
@@ -231,11 +250,16 @@ function scheduleRoutineFoldDayRollover() {
 scheduleRoutineFoldDayRollover();
 
 // 自动日志清理维护定时器：每小时执行一次，自动清理超过 3 天的历史日志或多于 2000 条的数据
-setInterval(() => {
+const logMaintTimer = setInterval(() => {
   if (logs.length > 1500) {
     logs.splice(0, logs.length - 1000);
   }
+  const activeSet = new Set(logs);
+  for (const [k, entry] of routineFoldIndex.entries()) {
+    if (!activeSet.has(entry)) routineFoldIndex.delete(k);
+  }
 }, 3600 * 1000);
+if (logMaintTimer.unref) logMaintTimer.unref();
 
 /** 智能推断平台归属 */
 function inferLogPlatform(source, platform) {
@@ -246,8 +270,34 @@ function inferLogPlatform(source, platform) {
   return platform || 'ctyun';
 }
 
+/** 根据账号名或 Auth 消息推断日志归属的不可变 ownerId（防跨租户改名越权窥探日志） */
+function resolveLogOwnerId(source, message, accountName, explicitOwnerId = '') {
+  if (explicitOwnerId) return String(explicitOwnerId);
+  const accounts = (typeof appConfig !== 'undefined' && Array.isArray(appConfig?.accounts)) ? appConfig.accounts : [];
+  const users = (typeof appConfig !== 'undefined' && Array.isArray(appConfig?.users)) ? appConfig.users : [];
+  if (accountName) {
+    const acc = accounts.find(a => a.name === accountName || a.user === accountName);
+    if (acc && acc.ownerId) return acc.ownerId;
+  }
+  const msg = String(message || '');
+  const bracketMatches = msg.match(/\[([^\]]+)\]/g) || [];
+  if (source === 'Auth') {
+    for (const raw of bracketMatches) {
+      const token = raw.slice(1, -1);
+      const u = users.find(x => x.username === token);
+      if (u && u.id) return u.id;
+    }
+  }
+  for (const raw of bracketMatches) {
+    const token = raw.slice(1, -1);
+    const acc = accounts.find(a => a.name === token || a.user === token);
+    if (acc && acc.ownerId) return acc.ownerId;
+  }
+  return '';
+}
+
 /** 构造一条原始日志条目（不做任何折叠） */
-function buildLogEntry(source, message, level = 'info', accountName = '', platform = 'ctyun') {
+function buildLogEntry(source, message, level = 'info', accountName = '', platform = 'ctyun', ownerId = '') {
   return {
     id: 'log_' + (++logIdCounter),
     timestamp: getBeijingTimeString(),
@@ -255,6 +305,7 @@ function buildLogEntry(source, message, level = 'info', accountName = '', platfo
     message,
     level,
     accountName: accountName || '',
+    ownerId: resolveLogOwnerId(source, message, accountName, ownerId),
     platform: inferLogPlatform(source, platform),
     repeatCount: 1
   };
@@ -309,7 +360,13 @@ function ingestLogEntry(entry) {
       const updatePayload = { ...prev, isUpdate: true };
       for (const client of sseClients) {
         try {
+          if (typeof authManager !== 'undefined' && client.session && client.session.token) {
+            const active = authManager.verifySession(client.session.token);
+            if (!active) { sseClients.delete(client); try { client.res.end(); } catch (e) {} continue; }
+            client.session = { ...active, token: client.session.token };
+          }
           if (canUserSeeLog(client.session, prev)) {
+            if (client.res.writableLength > 512 * 1024) { sseClients.delete(client); try { client.res.destroy(); } catch (e) {} continue; }
             client.res.write(`data: ${JSON.stringify(updatePayload)}\n\n`);
           }
         } catch (e) {
@@ -369,7 +426,13 @@ function ingestLogEntry(entry) {
   // 推送给具备权限的 SSE 客户端
   for (const client of sseClients) {
     try {
+      if (typeof authManager !== 'undefined' && client.session && client.session.token) {
+        const active = authManager.verifySession(client.session.token);
+        if (!active) { sseClients.delete(client); try { client.res.end(); } catch (e) {} continue; }
+        client.session = { ...active, token: client.session.token };
+      }
       if (canUserSeeLog(client.session, entry)) {
+        if (client.res.writableLength > 512 * 1024) { sseClients.delete(client); try { client.res.destroy(); } catch (e) {} continue; }
         client.res.write(`data: ${JSON.stringify(entry)}\n\n`);
       }
     } catch (e) {
@@ -386,11 +449,56 @@ function ingestLogEntry(entry) {
  *   内存里则折叠成一条 + xN 供界面展示。这样既能"事后取证"，界面又不会被刷屏。
  *   历史教训：日志只在内存里时，服务一重启就无法复盘"关机那一刻保活在不在跑"。
  */
-function appendLog(source, message, level = 'info', accountName = '', platform = 'ctyun') {
+function pushSsePayload(entry, payload) {
+  for (const client of sseClients) {
+    try {
+      // 实时复核会话是否仍有效（登出/删号后立即断开 SSE）
+      const activeSession = client.session && client.session.token
+        ? authManager.verifySession(client.session.token)
+        : null;
+      if (!activeSession) {
+        sseClients.delete(client);
+        try { client.res.end(); } catch (e) {}
+        continue;
+      }
+      client.session = { ...activeSession, token: client.session.token };
+      if (!canUserSeeLog(client.session, entry)) continue;
+      if (client.res.writableLength > 512 * 1024) {
+        sseClients.delete(client);
+        try { client.res.destroy(); } catch (e) {}
+        continue;
+      }
+      client.res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch (e) {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function disconnectSseForUser(userId, keepToken = null) {
+  for (const client of sseClients) {
+    if (client.session && client.session.userId === userId && client.session.token !== keepToken) {
+      sseClients.delete(client);
+      try { client.res.end(); } catch (e) {}
+    }
+  }
+}
+
+function disconnectSseForToken(token) {
+  if (!token) return;
+  for (const client of sseClients) {
+    if (client.session && client.session.token === token) {
+      sseClients.delete(client);
+      try { client.res.end(); } catch (e) {}
+    }
+  }
+}
+
+function appendLog(source, message, level = 'info', accountName = '', platform = 'ctyun', ownerId = '') {
   // 【2026-09-26】跨天则**先把例行日志的折叠计数归零**，再落这条新日志 ——
   // 保证"昨天那条"的 xN 不会在跨天后的第一条上被加成 x(N+1)（进程休眠/重启后靠这里补上）。
   rolloverRoutineFoldCountsIfNeeded(false);
-  const entry = buildLogEntry(source, message, level, accountName, platform);
+  const entry = buildLogEntry(source, message, level, accountName, platform, ownerId);
   logPersister.append(entry);
   ingestLogEntry(entry);
 }
@@ -416,6 +524,7 @@ function bootstrapLogsFromDisk() {
       message: row.message || '',
       level: row.level || 'info',
       accountName: row.accountName || '',
+      ownerId: row.ownerId || '',
       platform: row.platform || 'ctyun',
       repeatCount: Math.max(1, parseInt(row.repeatCount, 10) || 1)
     });
@@ -425,30 +534,28 @@ function bootstrapLogsFromDisk() {
 
 function canUserSeeLog(session, logEntry) {
   // 未登录完全不可见日志
-  if (!session) return false;
+  if (!session || !logEntry) return false;
   // 管理员可见全局所有日志
   if (session.role === 'admin') return true;
-  
-  // 普通用户权限严格收敛：只能看到属于自己用户账号的相关日志
-  const currentUsername = session.username;
 
-  // 1. 如果是认证或用户操作日志，只有针对该用户自己的日志才展示给该用户
+  // 优先按日志生成时绑定的不可变 ownerId 鉴权，杜绝普通用户通过改账号备注名窥探他人/系统日志
+  if (logEntry.ownerId) {
+    return logEntry.ownerId === session.userId;
+  }
+
+  // 兼容旧版磁盘历史日志（不含 ownerId）：仅允许匹配本人用户名（Auth）或本人云账号的登录标识 user
+  const currentUsername = session.username;
   if (logEntry.source === 'Auth') {
     if (logEntry.message && logEntry.message.includes(`[${currentUsername}]`)) {
       return true;
     }
+    return false;
   }
 
-  // 2. 如果是云电脑任务/心跳日志，必须严格匹配该用户自己名下的云电脑账号名称或手机号
-  const ownedAccounts = appConfig.accounts.filter(a => a.ownerId === session.userId);
-  const ownedAccNames = ownedAccounts.map(a => a.name).filter(Boolean);
+  const ownedAccounts = (appConfig.accounts || []).filter(a => a.ownerId === session.userId);
   const ownedAccUsers = ownedAccounts.map(a => a.user).filter(Boolean);
-  
-  if (logEntry.accountName && (ownedAccNames.includes(logEntry.accountName) || ownedAccUsers.includes(logEntry.accountName))) {
+  if (logEntry.accountName && ownedAccUsers.includes(logEntry.accountName)) {
     return true;
-  }
-  for (const name of ownedAccNames) {
-    if (logEntry.message && logEntry.message.includes(`[${name}]`)) return true;
   }
   for (const u of ownedAccUsers) {
     if (logEntry.message && logEntry.message.includes(`[${u}]`)) return true;
@@ -477,36 +584,77 @@ function sha256(str) {
 }
 
 function generateDeviceCode() {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let s = '';
-  for (let i = 0; i < 32; i++) s += chars.charAt(Math.floor(Math.random() * chars.length));
-  return 'web_' + s;
+  return 'web_' + crypto.randomBytes(24).toString('base64url').slice(0, 32);
 }
 
-// SSRF 防护：校验 URL 是否为安全的外部公共 HTTP/HTTPS 地址
+function isPrivateIPv4(ip) {
+  if (!net.isIPv4(ip)) return false;
+  const parts = ip.split('.').map(Number);
+  if (parts[0] === 0) return true;                                        // 0.0.0.0/8
+  if (parts[0] === 10) return true;                                       // 10.0.0.0/8
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true; // 100.64.0.0/10 CGNAT / 云元数据
+  if (parts[0] === 127) return true;                                      // 127.0.0.0/8 loopback
+  if (parts[0] === 169 && parts[1] === 254) return true;                  // 169.254.0.0/16 link-local / IMDS
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;  // 172.16.0.0/12
+  if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return true;  // 192.0.0.0/24
+  if (parts[0] === 192 && parts[1] === 168) return true;                  // 192.168.0.0/16
+  if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true; // 198.18.0.0/15
+  if (parts[0] >= 224) return true;                                       // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+// SSRF 防护：校验 URL/IP 是否为安全的外部公共 HTTP/HTTPS 地址
 function isPrivateIpOrHost(hostname) {
-  const h = (hostname || '').toLowerCase().trim();
+  let h = (hostname || '').toLowerCase().trim();
   if (!h) return true;
-  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0') return true;
-  if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.lan')) return true;
+  // WHATWG URL 对 IPv6 字面量会保留方括号（如 "[::1]"），必须剥离后再校验
+  if (h.startsWith('[') && h.endsWith(']')) {
+    h = h.slice(1, -1);
+  }
+  // 剥离 IPv6 zone index（如 fe80::1%eth0）
+  const zoneIdx = h.indexOf('%');
+  if (zoneIdx >= 0) h = h.slice(0, zoneIdx);
+  if (!h) return true;
+
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0') return true;
+  if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.lan') || h.endsWith('.home.arpa')) return true;
 
   if (net.isIPv4(h)) {
-    const parts = h.split('.').map(Number);
-    if (parts[0] === 127) return true; // 127.0.0.0/8 loopback
-    if (parts[0] === 10) return true;  // 10.0.0.0/8 private
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true; // 172.16.0.0/12 private
-    if (parts[0] === 192 && parts[1] === 168) return true; // 192.168.0.0/16 private
-    if (parts[0] === 169 && parts[1] === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (parts[0] === 0) return true;   // 0.0.0.0/8 current network
+    return isPrivateIPv4(h);
   }
 
   if (net.isIPv6(h)) {
-    if (h === '::1' || h === '::') return true;
-    if (h.startsWith('fe80:')) return true; // link-local
-    if (h.startsWith('fc00:') || h.startsWith('fd00:')) return true; // ULA
+    if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') return true;
+    // IPv4-mapped IPv6（点分十进制 ::ffff:127.0.0.1 或十六进制 ::ffff:7f00:1）
+    const mappedDot = h.match(/^(?:0{0,4}:){0,5}::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mappedDot) return isPrivateIPv4(mappedDot[1]);
+    const mappedHex = h.match(/^(?:0{0,4}:){0,5}::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateIPv4(v4);
+    }
+    const firstHextet = h.split(':')[0] || '';
+    if (/^fe[89ab][0-9a-f]?$/.test(firstHextet)) return true; // fe80::/10 link-local
+    if (/^f[cd][0-9a-f]{0,2}$/.test(firstHextet)) return true; // fc00::/7 ULA
+    if (/^ff[0-9a-f]{0,2}$/.test(firstHextet)) return true;   // ff00::/8 multicast
+    if (firstHextet === '100' && h.startsWith('100::')) return true; // discard-only
   }
 
   return false;
+}
+
+function maskWebhookForLog(rawUrl) {
+  const s = String(rawUrl || '');
+  if (!s) return '';
+  try {
+    const clean = s.split('@SEC')[0].trim();
+    const u = new URL(clean);
+    return `${u.protocol}//${u.host}${u.pathname.slice(0, 24)}${u.pathname.length > 24 ? '…' : ''}`;
+  } catch (e) {
+    return s.length > 10 ? s.slice(0, 4) + '****' + s.slice(-3) : '****';
+  }
 }
 
 function isValidWebhookTarget(channel, rawTarget) {
@@ -531,15 +679,49 @@ function isValidWebhookTarget(channel, rawTarget) {
 
   // URL 型推送渠道 (webhook, qywx, dingtalk, feishu, bark)
   try {
-    // 剥离可能附带的 @SEC... 密钥后缀以供 URL 校验
-    const checkUrl = target.split('@SEC')[0].trim();
+    // 剥离可能附带的 @SEC... 密钥后缀（钉钉）或飞书 @secret 后缀以供 URL 校验
+    let checkUrl = target;
+    if (ch === 'dingtalk' && target.includes('@SEC')) {
+      checkUrl = target.split('@SEC')[0].trim();
+    } else if (ch === 'feishu' && target.includes('@')) {
+      const idx = target.lastIndexOf('@');
+      checkUrl = target.slice(0, idx).trim();
+    }
     const u = new URL(checkUrl);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    // 拒绝含 userinfo 的 URL，防止 userinfo@host 解析差异绕过 SSRF
+    if (u.username || u.password) return false;
     if (isPrivateIpOrHost(u.hostname)) return false;
     return true;
   } catch (e) {
     return false;
   }
+}
+
+async function assertSafePublicUrl(rawUrl) {
+  const u = new URL(rawUrl);
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('仅允许 HTTP/HTTPS 协议');
+  }
+  if (u.username || u.password) {
+    throw new Error('禁止 URL 包含身份认证段');
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (isPrivateIpOrHost(host)) {
+    throw new Error('拒绝访问内网或私有地址');
+  }
+  if (!net.isIP(host)) {
+    const records = await dns.promises.lookup(host, { all: true });
+    if (!records || records.length === 0) {
+      throw new Error('目标域名解析失败');
+    }
+    for (const r of records) {
+      if (isPrivateIpOrHost(r.address)) {
+        throw new Error(`安全拦截：目标域名解析到私有/内网 IP (${r.address})`);
+      }
+    }
+  }
+  return u.toString();
 }
 
 function isValidWebhookUrl(rawUrl) {
@@ -562,7 +744,7 @@ async function sendNotification(settings, title, content, extraVars = {}) {
 
   // SSRF 安全防御与有效性校验
   if (notify.webhookUrl && !isValidWebhookTarget(channel, notify.webhookUrl)) {
-    appendLog('Notify', `[安全拦截] 拒绝向私有/内网或非法协议地址发送 Webhook: ${notify.webhookUrl}`, 'error');
+    appendLog('Notify', `[安全拦截] 拒绝向私有/内网或非法协议地址发送 Webhook: ${maskWebhookForLog(notify.webhookUrl)}`, 'error');
     return { success: false, message: '安全拦截：禁止向内网/本地私有地址或非法格式发送推送' };
   }
   
@@ -589,25 +771,29 @@ async function sendNotification(settings, title, content, extraVars = {}) {
 
   try {
     if (channel === 'webhook' && notify.webhookUrl) {
-      const res = await fetch(notify.webhookUrl, {
+      const safeUrl = await assertSafePublicUrl(notify.webhookUrl.trim());
+      const res = await fetchWithTimeout(safeUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: finalTitle, content: finalContent, time: vars['{time}'] })
-      });
+      }, 15000);
       return { success: res.ok, message: `HTTP ${res.status}` };
     } else if (channel === 'qywx' && notify.webhookUrl) {
       // 企业微信机器人 Webhook (支持 markdown 格式)
+      const safeUrl = await assertSafePublicUrl(notify.webhookUrl.trim());
       const qywxPayload = {
         msgtype: 'markdown',
         markdown: {
           content: `### ${finalTitle}\n\n${finalContent}\n\n> 触发时间: ${vars['{time}']}`
         }
       };
-      const res = await fetch(notify.webhookUrl, {
+      const res = await fetchWithTimeout(safeUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(qywxPayload)
-      });
+      }, 15000);
       const qywxData = await res.json().catch(() => ({}));
       return { success: res.ok && qywxData.errcode === 0, message: qywxData.errmsg || `HTTP ${res.status}` };
     } else if (channel === 'dingtalk' && notify.webhookUrl) {
@@ -619,11 +805,11 @@ async function sendNotification(settings, title, content, extraVars = {}) {
         dingUrl = `https://oapi.dingtalk.com/robot/send?access_token=${dingUrl}`;
       }
 
-      // 2. 支持从 URL 中智能提取加签密钥: 如 https://oapi.dingtalk.com/robot/send?access_token=xxx&secret=SECxxx 或 url@SECxxx
+      // 2. 支持从 URL 中智能提取加签密钥: 仅按 @SEC 精确拆分（避免与 URL userinfo @ 冲突）
       if (dingUrl.includes('@SEC')) {
-        const parts = dingUrl.split('@');
-        dingUrl = parts[0].trim();
-        dingSecret = dingSecret || parts[1].trim();
+        const idx = dingUrl.indexOf('@SEC');
+        dingSecret = dingSecret || dingUrl.slice(idx + 1).trim();
+        dingUrl = dingUrl.slice(0, idx).trim();
       } else if (dingUrl.includes('secret=')) {
         try {
           const u = new URL(dingUrl);
@@ -635,6 +821,8 @@ async function sendNotification(settings, title, content, extraVars = {}) {
           }
         } catch (e) {}
       }
+
+      dingUrl = await assertSafePublicUrl(dingUrl);
 
       // 3. 如果开启或提供了加签密钥 (SEC...)，严格按照钉钉官方标准计算 HmacSHA256 签名并追加到 URL
       if (dingSecret) {
@@ -654,11 +842,12 @@ async function sendNotification(settings, title, content, extraVars = {}) {
           text: `### ${finalTitle}\n\n${finalContent}\n\n> 触发时间: ${vars['{time}']}`
         }
       };
-      const res = await fetch(dingUrl, {
+      const res = await fetchWithTimeout(dingUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(dingPayload)
-      });
+      }, 15000);
       const dingData = await res.json().catch(() => ({}));
       let errMsg = dingData.errmsg || `HTTP ${res.status}`;
       if (dingData.errcode === 310000) {
@@ -677,12 +866,13 @@ async function sendNotification(settings, title, content, extraVars = {}) {
       let feishuUrl = notify.webhookUrl.trim();
       let feishuSecret = (notify.secret || '').trim();
 
-      // 支持从 URL 提取 secret: url@secret
+      // 支持从 URL 末尾提取 secret: url@secret（使用 lastIndexOf 避免与 URL 解析冲突）
       if (feishuUrl.includes('@')) {
-        const parts = feishuUrl.split('@');
-        feishuUrl = parts[0].trim();
-        feishuSecret = feishuSecret || parts[1].trim();
+        const idx = feishuUrl.lastIndexOf('@');
+        feishuSecret = feishuSecret || feishuUrl.slice(idx + 1).trim();
+        feishuUrl = feishuUrl.slice(0, idx).trim();
       }
+      feishuUrl = await assertSafePublicUrl(feishuUrl);
 
       const feishuPayload = {
         msg_type: 'interactive',
@@ -713,41 +903,47 @@ async function sendNotification(settings, title, content, extraVars = {}) {
         feishuPayload.timestamp = timestamp;
         feishuPayload.sign = sign;
       }
-      const res = await fetch(notify.webhookUrl, {
+      const res = await fetchWithTimeout(feishuUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(feishuPayload)
-      });
+      }, 15000);
       const feishuData = await res.json().catch(() => ({}));
       const isOk = res.ok && (feishuData.code === 0 || feishuData.StatusCode === 0 || feishuData.code === undefined);
       return { success: isOk, message: feishuData.msg || feishuData.StatusMessage || `HTTP ${res.status}` };
     } else if (channel === 'serverchan' && notify.webhookUrl) {
-      const url = `https://sctapi.ftqq.com/${notify.webhookUrl}.send`;
-      const res = await fetch(url, {
+      const url = `https://sctapi.ftqq.com/${encodeURIComponent(notify.webhookUrl.trim())}.send`;
+      const res = await fetchWithTimeout(url, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ title: finalTitle, desp: finalContent }).toString()
-      });
+      }, 15000);
       return { success: res.ok, message: `HTTP ${res.status}` };
     } else if (channel === 'pushplus' && notify.webhookUrl) {
-      const res = await fetch('http://www.pushplus.plus/send', {
+      const res = await fetchWithTimeout('https://www.pushplus.plus/send', {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: notify.webhookUrl, title: finalTitle, content: finalContent })
-      });
+        body: JSON.stringify({ token: notify.webhookUrl.trim(), title: finalTitle, content: finalContent })
+      }, 15000);
       return { success: res.ok, message: `HTTP ${res.status}` };
     } else if (channel === 'bark' && notify.webhookUrl) {
-      const base = notify.webhookUrl.replace(/\/+$/, '');
-      const res = await fetch(`${base}/${encodeURIComponent(finalTitle)}/${encodeURIComponent(finalContent)}`);
+      const base = (await assertSafePublicUrl(notify.webhookUrl.trim())).replace(/\/+$/, '');
+      const res = await fetchWithTimeout(`${base}/${encodeURIComponent(finalTitle)}/${encodeURIComponent(finalContent)}`, {
+        redirect: 'error'
+      }, 15000);
       return { success: res.ok, message: `HTTP ${res.status}` };
     } else if (channel === 'telegram' && notify.webhookUrl) {
       const [botToken, chatId] = notify.webhookUrl.split('@');
       if (botToken && chatId) {
-        const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        const res = await fetchWithTimeout(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
           method: 'POST',
+          redirect: 'error',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: chatId, text: `*${finalTitle}*\n\n${finalContent}`, parse_mode: 'Markdown' })
-        });
+        }, 15000);
         return { success: res.ok, message: `HTTP ${res.status}` };
       }
     }
@@ -1020,14 +1216,14 @@ function saveConfig(cfg) {
     }
 
     const jsonStr = JSON.stringify(diskClone, null, 2);
-    // 1. 原子写入主配置文件 (防崩溃/防断电截断)
-    atomicWriteFileSync(CONFIG_FILE, jsonStr, 'utf8');
+    // 1. 原子写入主配置文件 (防崩溃/防断电截断，0o600 仅属主可读)
+    atomicWriteFileSync(CONFIG_FILE, jsonStr, 'utf8', 0o600);
 
     // 2. 自动同步持久化备份文件 (app_config.json.bak)
     if (Array.isArray(diskClone.accounts) || Array.isArray(diskClone.users)) {
       try {
         const BAK_FILE = CONFIG_FILE + '.bak';
-        atomicWriteFileSync(BAK_FILE, jsonStr, 'utf8');
+        atomicWriteFileSync(BAK_FILE, jsonStr, 'utf8', 0o600);
       } catch (e) {}
     }
 
@@ -1044,7 +1240,7 @@ function saveConfig(cfg) {
       keepAliveSeconds: configToSave.settings?.keepAliveSeconds || 60,
       accounts: active
     };
-    atomicWriteFileSync(ACCOUNTS_JSON, JSON.stringify(ctyunJson, null, 2), 'utf8');
+    atomicWriteFileSync(ACCOUNTS_JSON, JSON.stringify(ctyunJson, null, 2), 'utf8', 0o600);
     return true;
   } catch (e) {
     console.error('保存配置失败:', e);
@@ -2200,17 +2396,16 @@ class CtYunClient {
     }
   }
 
-  // 检测外部/官网/控制台开机：若之前处于关机/保活关闭，一旦检测到云电脑真正恢复运行中，自动恢复开启保活
+  // 检测外部/官网/控制台开机：仅当之前是因手动关机被阻断（manualShutdown=true）且用户未显式关闭保活时，才自动恢复守护
   checkExternalPowerOn(desktop) {
     if (!desktop) return;
     const isRunning = desktop.useStatusText === '运行中' || desktop.useStatus == 25;
-    if (isRunning && !this.resolveTask('keepAlive').enabled) {
-      this.account.features.keepAlive = true;
+    if (isRunning && this.account.manualShutdown === true && this.account.features?.keepAlive !== false) {
       this.account.manualShutdown = false;
       this.account.stats = this.account.stats || {};
       this.account.stats.keepAliveStatus = 'online';
       saveConfig(appConfig);
-      appendLog('KeepAlive', `[${this.account.name || this.account.user}] 🎉 检测到云电脑已成功开机启动，已自动恢复保活开关与后台长连接守护！`, 'success');
+      appendLog('KeepAlive', `[${this.account.name || this.account.user}] 🎉 检测到云电脑已成功开机启动，已自动恢复后台长连接守护！`, 'success');
       this.startKeepAliveWorker();
     }
   }
@@ -2344,15 +2539,23 @@ class CtYunClient {
   startKeepAliveWorker() {
     if (this.workerRunning) return;
     this.workerRunning = true;
-    this.runCycleLoop();
+    this._loopGen = (this._loopGen || 0) + 1;
+    this.runCycleLoop(this._loopGen);
   }
 
   stopKeepAliveWorker() {
     this.workerRunning = false;
-    if (this.loopTimer) clearTimeout(this.loopTimer);
-    if (this.countdownTimer) clearInterval(this.countdownTimer);
+    this._loopGen = (this._loopGen || 0) + 1;
+    if (this.loopTimer) { clearTimeout(this.loopTimer); this.loopTimer = null; }
+    if (this.countdownTimer) { clearInterval(this.countdownTimer); this.countdownTimer = null; }
+    if (this.clinkPingTimer) { clearInterval(this.clinkPingTimer); this.clinkPingTimer = null; }
+    if (this.hangRetryTimer) { clearTimeout(this.hangRetryTimer); this.hangRetryTimer = null; }
+    if (this.signVerifyTimer) { clearTimeout(this.signVerifyTimer); this.signVerifyTimer = null; }
+    if (typeof this.endCurrentSession === 'function') {
+      try { this.endCurrentSession('Worker Stopped'); } catch (e) {}
+    }
     if (this.ws) {
-      try { this.ws.close(); } catch (e) {}
+      try { this.ws.terminate ? this.ws.terminate() : this.ws.close(); } catch (e) {}
     }
     this.wsAlive = false;
     this.metrics.status = 'offline';
@@ -2670,42 +2873,51 @@ class CtYunClient {
               if (isHangMode || goalTaskName) {
                 const watchTaskName = goalTaskName || '使用1小时';
                 const isGoalHang = !goalTaskName; // 未指定目标 = 经典挂机 (1 小时)
+                let checkingGoal = false;
                 const checkGoalProgress = async () => {
-                  if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-                  await this.refreshOfficialTasks();
-                  const goalTask = this.metrics.officialTasks?.find(t => t.name.includes(watchTaskName));
-                  const curSec = goalTask ? (goalTask.current || 0) : 0;
-                  const totSec = goalTask ? (goalTask.total || 3600) : 3600;
+                  if (checkingGoal || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                  checkingGoal = true;
+                  try {
+                    await this.refreshOfficialTasks();
+                    const goalTask = this.metrics.officialTasks?.find(t => t.name.includes(watchTaskName));
+                    const curSec = goalTask ? (goalTask.current || 0) : 0;
+                    const totSec = goalTask ? (goalTask.total || 3600) : 3600;
 
-                  if (goalTask && (goalTask.status === 2 || (totSec > 0 && curSec >= totSec))) {
-                    if (hangCheckInterval) clearInterval(hangCheckInterval);
-                    if (isGoalHang) {
-                      appendLog('KeepAlive', `[${accName}][${desktopName}] 🎉 恭喜！今日使用 AI 云电脑 1 小时挂机任务已圆满达成 (+100积分)！后台长连接立即主动让位关闭，转入脉冲保活防休眠模式。`, 'success');
-                      sendAccountNotification(
-                        this.account,
-                        `🎉 挂机1小时任务达成 - ${accName}`,
-                        `账号【${accName}】今日使用 AI 云电脑达到 1 小时任务已完成，100 积分已入账！`
-                      );
-                      endSession('Today Hang Goal Achieved');
+                    if (goalTask && (goalTask.status === 2 || (totSec > 0 && curSec >= totSec))) {
+                      if (hangCheckInterval) { clearInterval(hangCheckInterval); hangCheckInterval = null; }
+                      if (isGoalHang) {
+                        appendLog('KeepAlive', `[${accName}][${desktopName}] 🎉 恭喜！今日使用 AI 云电脑 1 小时挂机任务已圆满达成 (+100积分)！后台长连接立即主动让位关闭，转入脉冲保活防休眠模式。`, 'success');
+                        sendAccountNotification(
+                          this.account,
+                          `🎉 挂机1小时任务达成 - ${accName}`,
+                          `账号【${accName}】今日使用 AI 云电脑达到 1 小时任务已完成，100 积分已入账！`
+                        );
+                        endSession('Today Hang Goal Achieved');
+                      } else {
+                        goalAchieved = true;
+                        appendLog('Sign', `[${accName}][${desktopName}] 🎉 官方任务中心已实时确认【${watchTaskName}】达成 (+100积分)！登录打卡已真实完成！`, 'success');
+                        endSession('Sign Goal Achieved');
+                      }
+                    } else if (isGoalHang) {
+                      const curMin = Math.floor(curSec / 60);
+                      const totMin = Math.floor(totSec / 60);
+                      const remainSec = Math.max(0, totSec - curSec);
+                      this.metrics.lastHeartbeatResult = `[${desktopName}] 挂机累加中: 已在线 ${curMin}/${totMin} 分钟 (${curSec}/${totSec}秒，剩余约 ${Math.ceil(remainSec / 60)} 分钟)`;
+                      this.metrics.cycleCountdown = remainSec;
                     } else {
-                      goalAchieved = true;
-                      appendLog('Sign', `[${accName}][${desktopName}] 🎉 官方任务中心已实时确认【${watchTaskName}】达成 (+100积分)！登录打卡已真实完成！`, 'success');
-                      endSession('Sign Goal Achieved');
+                      this.metrics.lastHeartbeatResult = `[${desktopName}] 桌面登录认领保持中，等待官方任务中心确认【${watchTaskName}】...`;
+                      this.metrics.cycleCountdown = Math.max(0, totSec - curSec);
                     }
-                  } else if (isGoalHang) {
-                    const curMin = Math.floor(curSec / 60);
-                    const totMin = Math.floor(totSec / 60);
-                    const remainSec = Math.max(0, totSec - curSec);
-                    this.metrics.lastHeartbeatResult = `[${desktopName}] 挂机累加中: 已在线 ${curMin}/${totMin} 分钟 (${curSec}/${totSec}秒，剩余约 ${Math.ceil(remainSec / 60)} 分钟)`;
-                    this.metrics.cycleCountdown = remainSec;
-                  } else {
-                    this.metrics.lastHeartbeatResult = `[${desktopName}] 桌面登录认领保持中，等待官方任务中心确认【${watchTaskName}】...`;
-                    this.metrics.cycleCountdown = Math.max(0, Math.round((totSec - curSec) / 1000));
+                  } catch (e) {
+                    appendLog('Heartbeat', `[${accName}][${desktopName}] 任务进度复核异常: ${e.message}`, 'warning');
+                  } finally {
+                    checkingGoal = false;
                   }
                 };
 
-                setTimeout(checkGoalProgress, 2500);
-                hangCheckInterval = setInterval(checkGoalProgress, 15000);
+                if (hangCheckInterval) clearInterval(hangCheckInterval);
+                setTimeout(() => { checkGoalProgress().catch(() => {}); }, 2500);
+                hangCheckInterval = setInterval(() => { checkGoalProgress().catch(() => {}); }, 15000);
               } else {
                 this.metrics.lastHeartbeatResult = `[${desktopName}] 脉冲保活握手就绪，已向网关发送 REDQ/心跳`;
               }
@@ -3040,10 +3252,10 @@ class CtYunClient {
     }
   }
 
-  async runCycleLoop() {
+  async runCycleLoop(gen = this._loopGen) {
     const accName = this.account.name || this.account.user;
 
-    while (this.workerRunning) {
+    while (this.workerRunning && gen === this._loopGen) {
       try {
         const kaGate = this.resolveTask('keepAlive');
         if (!kaGate.enabled) {
@@ -3345,12 +3557,64 @@ if (require.main === module) {
 // ==========================================================
 // HTTP 路由与 API 服务
 // ==========================================================
-function jsonResponse(res, data, statusCode = 200) {
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_PROXY_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_STATIC_CACHE_ENTRIES = 50;
+const MAX_STATIC_CACHE_BYTES = 50 * 1024 * 1024;
+
+function escapeHtmlServer(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeJsonForScript(val) {
+  return JSON.stringify(val)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/** 脱敏账号对象用于 API 返回：绝不向前端/轮询接口下发明文云账号密码或上游会话密钥 */
+function sanitizeAccountForApi(acc) {
+  if (!acc || typeof acc !== 'object') return acc;
+  const { password, savedLoginInfo, _smsCodeKey, ...safe } = acc;
+  safe.hasPassword = Boolean(password);
+  return safe;
+}
+
+function buildAuthCookieHeader(token, remember = false, isSecure = false) {
+  const parts = [
+    `token=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax'
+  ];
+  if (remember) parts.push(`Max-Age=${30 * 24 * 3600}`);
+  if (isSecure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function buildClearCookieHeader() {
+  return 'token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0';
+}
+
+function isRequestHttps(req) {
+  return !!(req?.socket?.encrypted || String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase() === 'https');
+}
+
+function jsonResponse(res, data, statusCode = 200, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS'
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    ...extraHeaders
   });
   res.end(JSON.stringify(data));
 }
@@ -3362,48 +3626,104 @@ function serveStatic(res, filePath, contentType) {
       res.end('File Not Found');
     } else {
       let content = data;
-      // 若返回 HTML，动态将当前最新的系统主标题与副标题注入模板，杜绝页面刷新时回跳闪烁！
+      // 若返回 HTML，动态将当前最新的系统主标题与副标题注入模板（严格 HTML 转义 + 函数替换避免 $ 注入）
       if (contentType.includes('text/html')) {
         let htmlStr = data.toString('utf8');
-        const currentTitle = appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心';
-        const currentSubtitle = appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机';
-        htmlStr = htmlStr.replace(/<h1 id="main-system-title">[^<]*<\/h1>/, `<h1 id="main-system-title">${currentTitle}<\/h1>`);
-        htmlStr = htmlStr.replace(/(<p style="font-size: 13px; color: var\(--text-muted\); margin-top: 2px;">)[^<]*(<\/p>)/, `$1${currentSubtitle}$2`);
-        htmlStr = htmlStr.replace(/<title>[^<]*<\/title>/, `<title>${currentTitle} - 多账号保活控制台<\/title>`);
+        const currentTitle = escapeHtmlServer(appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心');
+        const currentSubtitle = escapeHtmlServer(appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机');
+        htmlStr = htmlStr.replace(/<h1 id="main-system-title">[^<]*<\/h1>/, () => `<h1 id="main-system-title">${currentTitle}<\/h1>`);
+        htmlStr = htmlStr.replace(/(<p style="font-size: 13px; color: var\(--text-muted\); margin-top: 2px;">)[^<]*(<\/p>)/, (_, p1, p2) => `${p1}${currentSubtitle}${p2}`);
+        htmlStr = htmlStr.replace(/<title>[^<]*<\/title>/, () => `<title>${currentTitle} - 多账号保活控制台<\/title>`);
         content = Buffer.from(htmlStr, 'utf8');
       }
       res.writeHead(200, {
         'Content-Type': contentType,
-        'Cache-Control': 'no-store, must-revalidate'
+        'Cache-Control': 'no-store, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+        'Referrer-Policy': 'no-referrer'
       });
       res.end(content);
     }
   });
 }
 
-function parseJsonBody(req) {
-  return new Promise((resolve) => {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
+function parseJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        try { req.destroy(); } catch (e) {}
+        finish(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('error', err => finish(err));
+    req.on('aborted', () => finish(new Error('请求已中止')));
     req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
       try {
-        resolve(JSON.parse(body || '{}'));
+        const parsed = JSON.parse(body || '{}');
+        finish(null, parsed && typeof parsed === 'object' ? parsed : {});
       } catch (e) {
-        resolve({});
+        finish(null, {});
       }
     });
   });
 }
 
+function isSameOriginForCookieCsrf(req) {
+  const host = String(req.headers.host || '').toLowerCase();
+  if (!host) return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      return new URL(origin).host.toLowerCase() === host;
+    } catch (e) {
+      return false;
+    }
+  }
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      return new URL(referer).host.toLowerCase() === host;
+    } catch (e) {
+      return false;
+    }
+  }
+  // 无 Origin/Referer 的非浏览器或同源 sendBeacon 在 SameSite=Lax 下允许通过
+  return true;
+}
+
 function getSessionFromReq(req, parsedUrl = null) {
   const authHeader = req.headers['authorization'] || '';
   let token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  let viaCookie = false;
   if (!token && parsedUrl) {
     token = parsedUrl.searchParams.get('token') || '';
   }
   if (!token && req.headers.cookie) {
     const m = req.headers.cookie.match(/(?:^|;\s*)token=([^;]+)/);
-    if (m) token = decodeURIComponent(m[1]);
+    if (m) {
+      try { token = decodeURIComponent(m[1]); } catch (e) { token = ''; }
+      viaCookie = true;
+    }
+  }
+  // Cookie 鉴权在写操作上执行同源 Origin/Referer 校验，拦截跨站 CSRF
+  if (viaCookie && req.method && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+    if (!isSameOriginForCookieCsrf(req)) return null;
   }
   const session = authManager.verifySession(token);
   if (session) {
@@ -3412,8 +3732,9 @@ function getSessionFromReq(req, parsedUrl = null) {
   return session;
 }
 
-// 缓存与代理天翼云电脑官方 Web 资产与模板
+// 缓存与代理天翼云电脑官方 Web 资产与模板（带总字节与条目上限 LRU 淘汰，防 OOM）
 const ctyunStaticCache = new Map();
+let ctyunStaticCacheBytes = 0;
 let cachedCtyunIndexHtml = '';
 let cachedCtyunIndexTime = 0;
 
@@ -3472,13 +3793,20 @@ async function proxyStaticAsset(res, targetUrl) {
     else if (targetUrl.endsWith('.png')) contentType = 'image/png';
     else if (targetUrl.endsWith('.ico')) contentType = 'image/x-icon';
 
-    if (buffer.length < 20 * 1024 * 1024) {
+    if (buffer.length < 10 * 1024 * 1024) {
+      while (ctyunStaticCache.size >= MAX_STATIC_CACHE_ENTRIES || (ctyunStaticCacheBytes + buffer.length > MAX_STATIC_CACHE_BYTES && ctyunStaticCache.size > 0)) {
+        const oldestKey = ctyunStaticCache.keys().next().value;
+        const oldestVal = ctyunStaticCache.get(oldestKey);
+        ctyunStaticCache.delete(oldestKey);
+        ctyunStaticCacheBytes = Math.max(0, ctyunStaticCacheBytes - (oldestVal?.buffer?.length || 0));
+      }
       ctyunStaticCache.set(targetUrl, { buffer, contentType });
+      ctyunStaticCacheBytes += buffer.length;
     }
 
     res.writeHead(200, {
       'Content-Type': contentType,
-      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'public, max-age=86400'
     });
     res.end(buffer);
@@ -3489,14 +3817,14 @@ async function proxyStaticAsset(res, targetUrl) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
+  try {
+  const safeHost = req.headers.host || `127.0.0.1:${PORT}`;
+  const parsedUrl = new URL(req.url || '/', `http://${safeHost}`);
   const pathname = parsedUrl.pathname;
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS'
+      'X-Content-Type-Options': 'nosniff'
     });
     res.end();
     return;
@@ -3581,10 +3909,10 @@ function rewardNeedsDesktop(prodId, prodType) {
       const injectScript = `
 <script>
 (function() {
-  // 1. 自动免密注入天翼官方认证凭据至 localStorage
-  const authData = ${JSON.stringify(authDataObj)};
-  const deviceCode = ${JSON.stringify(acc.deviceCode)};
-  const expiredAt = ${JSON.stringify(String(Date.now() + 72 * 3600 * 1000))};
+  // 1. 自动免密注入天翼官方认证凭据至 localStorage（转义 </script> 防脚本逃逸）
+  const authData = ${safeJsonForScript(authDataObj)};
+  const deviceCode = ${safeJsonForScript(acc.deviceCode)};
+  const expiredAt = ${safeJsonForScript(String(Date.now() + 72 * 3600 * 1000))};
   try {
     localStorage.setItem('web_device_code', deviceCode);
     localStorage.setItem('authExpiredAt', expiredAt);
@@ -3674,12 +4002,11 @@ function rewardNeedsDesktop(prodId, prodType) {
     }
   }
 
-  // 7. 前台网页生命周期与心跳保活双向感知感知探针
+  // 7. 前台网页生命周期与心跳保活双向感知探针（走同源 HttpOnly Cookie，不在 URL 中暴露 Token）
   // 打开页面每 5 秒发送心跳证明用户正在操作；页面关闭/离开时立即通知后台恢复保活守护
-  const accId = ${JSON.stringify(acc.id)};
-  const token = ${JSON.stringify(session.token || '')};
+  const accId = ${safeJsonForScript(acc.id)};
   function sendWebHeartbeat() {
-    fetch('/api/accounts/' + accId + '/web-active?token=' + encodeURIComponent(token), { method: 'POST' }).catch(() => {});
+    fetch('/api/accounts/' + accId + '/web-active', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
   }
   sendWebHeartbeat();
   const webHbTimer = setInterval(sendWebHeartbeat, 5000);
@@ -3687,16 +4014,16 @@ function rewardNeedsDesktop(prodId, prodType) {
   window.addEventListener('beforeunload', function() {
     clearInterval(webHbTimer);
     if (navigator.sendBeacon) {
-      navigator.sendBeacon('/api/accounts/' + accId + '/web-close?token=' + encodeURIComponent(token));
+      navigator.sendBeacon('/api/accounts/' + accId + '/web-close');
     } else {
-      fetch('/api/accounts/' + accId + '/web-close?token=' + encodeURIComponent(token), { method: 'POST', keepalive: true }).catch(() => {});
+      fetch('/api/accounts/' + accId + '/web-close', { method: 'POST', credentials: 'same-origin', keepalive: true }).catch(() => {});
     }
   });
 })();
 </script>
 `;
 
-      html = html.replace('<head>', '<head><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"><title>天翼云电脑 - ' + (acc.name || acc.user) + '</title>' + injectScript);
+      html = html.replace('<head>', () => '<head><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"><title>天翼云电脑 - ' + escapeHtmlServer(acc.name || acc.user) + '</title>' + injectScript);
       html = html.replace(/src="static\//g, 'src="/ctyun-static/static/');
       html = html.replace(/src="\.\/static\//g, 'src="/ctyun-static/static/');
       html = html.replace(/href="\.\/static\//g, 'href="/ctyun-static/static/');
@@ -3704,12 +4031,14 @@ function rewardNeedsDesktop(prodId, prodType) {
 
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store'
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
       });
       res.end(html);
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end('<h3 style="font-family:sans-serif;padding:20px;">连接云电脑服务异常: ' + err.message + '</h3>');
+      res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+      res.end('<h3 style="font-family:sans-serif;padding:20px;">连接云电脑服务异常: ' + escapeHtmlServer(err.message) + '</h3>');
     }
     return;
   }
@@ -3738,15 +4067,11 @@ function rewardNeedsDesktop(prodId, prodType) {
     return;
   }
 
-  // 天翼云 API 反向代理通道 (附带官方 Origin/Referer 防盗链透传与 CORS 响应头)
+  // 天翼云 API 反向代理通道 (强鉴权 + 仅限 HTTPS *.ctyun.cn + 请求体上限)
   if (pathname === '/api/ctyun-proxy') {
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS'
-      });
-      res.end();
+    const session = getSessionFromReq(req, parsedUrl);
+    if (!session) {
+      jsonResponse(res, { error: '未授权：请登录后再访问代理通道' }, 401);
       return;
     }
 
@@ -3758,19 +4083,34 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     try {
       const parsedTarget = new URL(targetUrl);
-      if (!parsedTarget.hostname.endsWith('.ctyun.cn')) {
+      if (parsedTarget.protocol !== 'https:' || !parsedTarget.hostname.endsWith('.ctyun.cn')) {
         jsonResponse(res, { error: 'Invalid proxy target' }, 403);
         return;
       }
 
       const bodyChunks = [];
-      req.on('data', chunk => bodyChunks.push(chunk));
-      req.on('end', async () => {
+      let totalBytes = 0;
+      let aborted = false;
+      req.on('data', chunk => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_PROXY_BODY_BYTES) {
+          aborted = true;
+          jsonResponse(res, { error: '代理请求体超出限制' }, 413);
+          try { req.destroy(); } catch (e) {}
+          return;
+        }
+        bodyChunks.push(chunk);
+      });
+      req.on('error', () => { aborted = true; });
+      req.on('aborted', () => { aborted = true; });
+      req.on('end', () => {
+        if (aborted) return;
         const bodyBuffer = Buffer.concat(bodyChunks);
         const outgoingHeaders = {};
         for (const [k, v] of Object.entries(req.headers)) {
           const lk = k.toLowerCase();
-          if (lk === 'host' || lk === 'origin' || lk === 'referer' || lk === 'content-length') continue;
+          if (lk === 'host' || lk === 'origin' || lk === 'referer' || lk === 'content-length' || lk === 'cookie' || lk === 'authorization') continue;
           outgoingHeaders[k] = v;
         }
         outgoingHeaders['host'] = parsedTarget.host;
@@ -3780,28 +4120,31 @@ function rewardNeedsDesktop(prodId, prodType) {
           outgoingHeaders['content-length'] = bodyBuffer.length;
         }
 
-        const clientModule = parsedTarget.protocol === 'http:' ? http : https;
-        const proxyReq = clientModule.request(targetUrl, {
+        const proxyReq = https.request(targetUrl, {
           method: req.method,
           headers: outgoingHeaders,
-          rejectUnauthorized: false
+          timeout: 30000
         }, proxyRes => {
           const respHeaders = {};
           for (const [k, v] of Object.entries(proxyRes.headers)) {
             if (k.toLowerCase() === 'set-cookie') continue;
             respHeaders[k] = v;
           }
-          respHeaders['access-control-allow-origin'] = '*';
-          respHeaders['access-control-allow-headers'] = '*';
-          respHeaders['access-control-allow-methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
-
+          respHeaders['x-content-type-options'] = 'nosniff';
           res.writeHead(proxyRes.statusCode, respHeaders);
           proxyRes.pipe(res);
         });
 
+        proxyReq.on('timeout', () => {
+          proxyReq.destroy(new Error('Upstream proxy timeout'));
+        });
         proxyReq.on('error', err => {
-          res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Proxy request failed: ' + err.message }));
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Proxy request failed: ' + err.message }));
+          } else {
+            res.end();
+          }
         });
 
         if (bodyBuffer.length > 0) {
@@ -3822,8 +4165,13 @@ function rewardNeedsDesktop(prodId, prodType) {
   }
   if (pathname.startsWith('/static/')) {
     const rel = pathname.substring(8);
-    const file = path.join(STATIC_DIR, rel);
-    if (fs.existsSync(file)) {
+    const resolvedStaticDir = path.resolve(STATIC_DIR);
+    const file = path.resolve(STATIC_DIR, rel);
+    if (!file.startsWith(resolvedStaticDir + path.sep)) {
+      jsonResponse(res, { error: 'Forbidden' }, 403);
+      return;
+    }
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) {
       let type = 'text/plain';
       if (rel.endsWith('.css')) type = 'text/css; charset=utf-8';
       else if (rel.endsWith('.js')) type = 'application/javascript; charset=utf-8';
@@ -3858,16 +4206,21 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     if (session.role === 'admin') {
       logs.length = 0;
+      routineFoldIndex.clear();
     } else {
-      // 普通用户只清除自身可见日志
+      // 普通用户只清除自身可见日志，并同步清理折叠索引里的失效引用
       for (let i = logs.length - 1; i >= 0; i--) {
         if (canUserSeeLog(session, logs[i])) {
           logs.splice(i, 1);
         }
       }
+      const activeSet = new Set(logs);
+      for (const [k, entry] of routineFoldIndex.entries()) {
+        if (!activeSet.has(entry)) routineFoldIndex.delete(k);
+      }
     }
 
-    appendLog('System', `用户 [${session.username}] 执行了一键清空历史日志`, 'info');
+    appendLog('System', `用户 [${session.username}] 执行了一键清空历史日志`, 'info', '', 'ctyun', session.userId);
     jsonResponse(res, { success: true, message: '历史日志已彻底清空！' });
     return;
   }
@@ -3880,12 +4233,23 @@ function rewardNeedsDesktop(prodId, prodType) {
       return;
     }
 
+    // 限制单用户并发 SSE 连接数，防止连接耗尽
+    let userSseCount = 0;
+    for (const c of sseClients) {
+      if (c.session && c.session.userId === session.userId) userSseCount++;
+    }
+    if (userSseCount >= 8) {
+      res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Too Many SSE Connections');
+      return;
+    }
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': '*'
+      'X-Content-Type-Options': 'nosniff'
     });
     // 立即下发初始心跳
     res.write(': connected\n\n');
@@ -3897,20 +4261,28 @@ function rewardNeedsDesktop(prodId, prodType) {
     const clientObj = { res, session };
     sseClients.add(clientObj);
 
-    // 每 15 秒主动下发一次 SSE 注释保持活跃，防止浏览器因静默判定连接超时
+    const cleanupSse = () => {
+      clearInterval(pingTimer);
+      sseClients.delete(clientObj);
+    };
+
+    // 每 15 秒主动下发一次 SSE 注释保持活跃，并复核会话有效性
     const pingTimer = setInterval(() => {
       try {
+        if (!authManager.verifySession(clientObj.session.token)) {
+          cleanupSse();
+          try { res.end(); } catch (e) {}
+          return;
+        }
         res.write(': ping\n\n');
       } catch (e) {
-        clearInterval(pingTimer);
-        sseClients.delete(clientObj);
+        cleanupSse();
       }
     }, 15000);
 
-    req.on('close', () => {
-      clearInterval(pingTimer);
-      sseClients.delete(clientObj);
-    });
+    req.on('close', cleanupSse);
+    res.on('close', cleanupSse);
+    res.on('error', cleanupSse);
     return;
   }
 
@@ -3920,8 +4292,10 @@ function rewardNeedsDesktop(prodId, prodType) {
     const remember = body.remember === true; // "30 天内免登录"勾选 ⇒ 会话落盘 + 前端持久存储
     const result = authManager.login(body.username, body.password, remember);
     if (result.success) {
-      appendLog('Auth', `用户 [${body.username}] 登录成功${remember ? '（已勾选 30 天内免登录）' : ''}`, 'info');
-      jsonResponse(res, result);
+      appendLog('Auth', `用户 [${result.user.username}] 登录成功${remember ? '（已勾选 30 天内免登录）' : ''}`, 'info', '', 'ctyun', result.user.id);
+      jsonResponse(res, result, 200, {
+        'Set-Cookie': buildAuthCookieHeader(result.token, remember, isRequestHttps(req))
+      });
     } else {
       jsonResponse(res, result, 400);
     }
@@ -3933,18 +4307,24 @@ function rewardNeedsDesktop(prodId, prodType) {
     const session = getSessionFromReq(req);
     if (session && session.token) {
       authManager.destroySession(session.token);
-      appendLog('Auth', `用户 [${session.username}] 已退出登录（会话已吊销）`, 'info');
+      disconnectSseForToken(session.token);
+      appendLog('Auth', `用户 [${session.username}] 已退出登录（会话已吊销）`, 'info', '', 'ctyun', session.userId);
     }
-    jsonResponse(res, { success: true, message: '已退出登录' });
+    jsonResponse(res, { success: true, message: '已退出登录' }, 200, {
+      'Set-Cookie': buildClearCookieHeader()
+    });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/register') {
     const body = await parseJsonBody(req);
-    const result = authManager.register(body.username, body.password);
+    const remember = body.remember === true;
+    const result = authManager.register(body.username, body.password, remember);
     if (result.success) {
-      appendLog('Auth', `新用户 [${body.username}] 注册成功 (默认配额: ${result.user.maxQuota}台)`, 'success');
-      jsonResponse(res, result, 201);
+      appendLog('Auth', `新用户 [${result.user.username}] 注册成功 (默认配额: ${result.user.maxQuota}台)`, 'success', '', 'ctyun', result.user.id);
+      jsonResponse(res, result, 201, {
+        'Set-Cookie': buildAuthCookieHeader(result.token, remember, isRequestHttps(req))
+      });
     } else {
       jsonResponse(res, result, 400);
     }
@@ -3959,13 +4339,20 @@ function rewardNeedsDesktop(prodId, prodType) {
       return;
     }
     const body = await parseJsonBody(req);
-    const newPwd = (body.newPassword || '').trim();
+    const newPwd = (typeof body.newPassword === 'string' ? body.newPassword : '').trim();
     if (!newPwd || newPwd.length < 5) {
       jsonResponse(res, { error: '新密码长度至少5位' }, 400);
       return;
     }
-    authManager.updateUserPassword(session.userId, newPwd);
-    appendLog('Auth', `用户 [${session.username}] 修改了自己的登录密码`, 'info');
+    if (typeof body.oldPassword === 'string' && body.oldPassword.length > 0) {
+      if (!authManager.verifyUserPassword(session.userId, body.oldPassword)) {
+        jsonResponse(res, { error: '当前密码校验失败' }, 400);
+        return;
+      }
+    }
+    authManager.updateUserPassword(session.userId, newPwd, session.token);
+    disconnectSseForUser(session.userId, session.token);
+    appendLog('Auth', `用户 [${session.username}] 修改了自己的登录密码（已吊销其他设备会话）`, 'info', '', 'ctyun', session.userId);
     jsonResponse(res, { success: true, message: '密码修改成功' });
     return;
   }
@@ -4018,6 +4405,11 @@ function rewardNeedsDesktop(prodId, prodType) {
     if (session) {
       const user = authManager.getUserById(session.userId);
       const accountsCount = appConfig.accounts.filter(a => a.ownerId === session.userId).length;
+      // 若通过 Bearer 头鉴权且浏览器尚未持有同源 HttpOnly Cookie，自动补种 Cookie 供 SSE / desktop-view 无 URL Token 使用
+      const hasCookieToken = /(?:^|;\s*)token=/.test(req.headers.cookie || '');
+      const extraHeaders = (!hasCookieToken && session.token)
+        ? { 'Set-Cookie': buildAuthCookieHeader(session.token, !!session.remember, isRequestHttps(req)) }
+        : {};
       jsonResponse(res, {
         isLoggedIn: true,
         systemTitle: appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心',
@@ -4030,7 +4422,7 @@ function rewardNeedsDesktop(prodId, prodType) {
           avatar: user.avatar || '',
           accountsCount
         }
-      });
+      }, 200, extraHeaders);
     } else {
       // 默认提供全局未登录或 admin 访客视图
       jsonResponse(res, {
@@ -4086,6 +4478,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       }
       const ok = authManager.updateUserPassword(userId, newPwd);
       if (ok) {
+        disconnectSseForUser(userId);
         appendLog('Admin', `管理员修改了用户 [${userId}] 的登录密码`, 'warning');
         jsonResponse(res, { success: true, message: '用户密码已更新' });
       } else {
@@ -4098,6 +4491,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       const userId = pathname.split('/')[4];
       const ok = authManager.deleteUser(userId);
       if (ok) {
+        disconnectSseForUser(userId);
         appendLog('Admin', `管理员删除了用户: ${userId}`, 'warning');
         jsonResponse(res, { success: true });
       } else {
@@ -4254,7 +4648,7 @@ function rewardNeedsDesktop(prodId, prodType) {
           return keepAliveView ? { ...d, keepAliveView } : { ...d };
         });
         return {
-          ...acc,
+          ...sanitizeAccountForApi(acc),
           platform: 'ecloud',
           desktops: ecloudDesktops,
           vms: ecloudDesktops,
@@ -4277,7 +4671,7 @@ function rewardNeedsDesktop(prodId, prodType) {
           return keepAliveView ? { ...vm, keepAliveView } : { ...vm };
         });
         return {
-          ...acc,
+          ...sanitizeAccountForApi(acc),
           platform: 'ydpc',
           vms: ydpcVms,
           desktops: ydpcVms,
@@ -4296,7 +4690,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       });
 
       return {
-        ...acc,
+        ...sanitizeAccountForApi(acc),
         platform: 'ctyun',
         desktops: ctyunDesktops,
         pulseIntervalSeconds: parseInt(appConfig.settings?.pulseIntervalSeconds) || 30,
@@ -4472,7 +4866,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       client.startKeepAliveWorker();
 
       appendLog('SOHO', `[${name}] 移动云账号添加成功，发现 ${vms.length} 台云主机，已自动启动保活守护`, 'success', name, 'ydpc');
-      jsonResponse(res, { success: true, account: newAcc }, 201);
+      jsonResponse(res, { success: true, account: sanitizeAccountForApi(newAcc) }, 201);
     } catch (e) {
       jsonResponse(res, { error: e.message || '移动云认证失败' }, 400);
     }
@@ -4532,8 +4926,9 @@ function rewardNeedsDesktop(prodId, prodType) {
       createdAt: new Date().toISOString()
     };
 
+    let draftClient = null;
     try {
-      const draftClient = new EcloudClient(draftAcc, {
+      draftClient = new EcloudClient(draftAcc, {
         appendLog,
         sendNotification: sendAccountNotification,
         saveConfig: () => saveConfig(appConfig),
@@ -4546,7 +4941,7 @@ function rewardNeedsDesktop(prodId, prodType) {
         const desktops = await draftClient.refreshDesktops().catch(() => []);
         finalizeEcloudAccount(draftAcc, draftClient);
         appendLog(ECLOUD_LOG_SOURCE, `[${name}] 移动公众账号添加成功，发现 ${desktops.length} 台云电脑，已启动独立保活守护`, 'success', name, 'ecloud');
-        jsonResponse(res, { success: true, account: draftAcc, desktops }, 201);
+        jsonResponse(res, { success: true, account: sanitizeAccountForApi(draftAcc), desktops }, 201);
         return;
       }
 
@@ -4585,9 +4980,11 @@ function rewardNeedsDesktop(prodId, prodType) {
         return;
       }
 
-      // locked / failed
+      // locked / failed：释放草稿侧车子进程，防止孤儿进程泄漏
+      try { draftClient.stop(); } catch (e) {}
       jsonResponse(res, { error: (r && r.error) || `移动公众登录未成功（${status || '未知'}）` }, 400);
     } catch (e) {
+      if (draftClient) { try { draftClient.stop(); } catch (_) {} }
       appendLog(ECLOUD_LOG_SOURCE, `[${name}] 添加移动公众账号失败: ${e.message}`, 'error', name, 'ecloud');
       jsonResponse(res, { error: e.message || '移动公众认证失败' }, 400);
     }
@@ -4616,7 +5013,7 @@ function rewardNeedsDesktop(prodId, prodType) {
         const desktops = await entry.client.refreshDesktops().catch(() => []);
         finalizeEcloudAccount(entry.acc, entry.client);
         appendLog(ECLOUD_LOG_SOURCE, `[${entry.acc.name}] 短信验证通过，移动公众账号添加成功（${desktops.length} 台云电脑）`, 'success', entry.acc.name, 'ecloud');
-        jsonResponse(res, { success: true, account: entry.acc, desktops }, 201);
+        jsonResponse(res, { success: true, account: sanitizeAccountForApi(entry.acc), desktops }, 201);
         return;
       }
       jsonResponse(res, { error: (r && r.error) || `验证未通过（${r && r.status}）` }, 400);
@@ -4789,7 +5186,7 @@ function rewardNeedsDesktop(prodId, prodType) {
     client.loginInfo = loginData;
     client.startKeepAliveWorker();
 
-    jsonResponse(res, newAcc, 201);
+    jsonResponse(res, sanitizeAccountForApi(newAcc), 201);
     return;
   }
 
@@ -4887,7 +5284,7 @@ function rewardNeedsDesktop(prodId, prodType) {
     else if (featureName === 'keepaliveInterval') featureCn = `独立保活周期 (${finalValue ? Math.round(finalValue/60) + '分钟' : '继承账号默认'})`;
 
     appendLog('System', `[${acc.name}] 已将云主机 [${vmKey}] 的【${featureCn}】更新为: ${finalValue ? (typeof finalValue === 'boolean' ? '开启' : finalValue + '秒') : '关闭/继承'}`, 'info');
-    jsonResponse(res, { success: true, target: updatedTarget, account: acc });
+    jsonResponse(res, { success: true, target: updatedTarget, account: sanitizeAccountForApi(acc) });
     return;
   }
 
@@ -4959,8 +5356,13 @@ function rewardNeedsDesktop(prodId, prodType) {
       await client.refreshOfficialTasks();
     }
 
+    if (!appConfig.accounts.includes(acc)) {
+      jsonResponse(res, { error: '账号已被删除' }, 404);
+      return;
+    }
+
     saveConfig(appConfig);
-    appendLog('System', `已更新账号配置: ${acc.name}`, 'info');
+    appendLog('System', `已更新账号配置: ${acc.name}`, 'info', acc.name, acc.platform || 'ctyun', acc.ownerId);
 
     const client = getClient(acc);
 
@@ -4980,7 +5382,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       client.stopKeepAliveWorker();
     }
 
-    jsonResponse(res, acc);
+    jsonResponse(res, sanitizeAccountForApi(acc));
     return;
   }
 
@@ -5029,11 +5431,14 @@ function rewardNeedsDesktop(prodId, prodType) {
     if (idx >= 0) {
       const deleted = appConfig.accounts.splice(idx, 1)[0];
       const client = clientInstances.get(accId);
-      if (client) client.stopKeepAliveWorker();
+      if (client) {
+        if (typeof client.stop === 'function') client.stop();
+        else if (typeof client.stopKeepAliveWorker === 'function') client.stopKeepAliveWorker();
+      }
       clientInstances.delete(accId);
 
       saveConfig(appConfig);
-      appendLog('System', `已删除账号: ${deleted.name}`, 'warning');
+      appendLog('System', `已删除账号: ${deleted.name}`, 'warning', deleted.name, deleted.platform || 'ctyun', deleted.ownerId);
       jsonResponse(res, { success: true });
     } else {
       jsonResponse(res, { error: '账号不存在' }, 404);
@@ -5704,10 +6109,8 @@ function rewardNeedsDesktop(prodId, prodType) {
       const targetUrl = `https://pc.ctyun.cn/#/desktop?id=${encodeURIComponent(b64Id)}`;
 
       const displayCfg = acc.displayConfig || { width: 2560, height: 1440, scale: 150 };
-      const sessionToken = getSessionFromReq(req)?.token || (parsedUrl.searchParams.get('token') || '');
-
-      // 直通操作页面入口 URL (带授权 Token 和云电脑 ID)
-      const directViewUrl = `/desktop-view?accId=${accId}&token=${encodeURIComponent(sessionToken || '')}&desktopId=${encodeURIComponent(objId)}`;
+      // 直通操作页面入口 URL（依赖同源 HttpOnly Cookie 鉴权，不再把 Token 暴露在查询串中）
+      const directViewUrl = `/desktop-view?accId=${encodeURIComponent(accId)}&desktopId=${encodeURIComponent(objId)}`;
 
       // 构造免密直达认证包 (localStorage.authData + web_device_code + authExpiredAt)
       const authDataObj = {
@@ -5729,7 +6132,6 @@ function rewardNeedsDesktop(prodId, prodType) {
       jsonResponse(res, {
         success: true,
         user: acc.user,
-        password: acc.password,
         deviceCode: acc.deviceCode,
         authData: authDataObj,
         authExpiredAt: String(Date.now() + 72 * 3600 * 1000),
@@ -6337,7 +6739,8 @@ function rewardNeedsDesktop(prodId, prodType) {
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Disposition': `attachment; filename="ctyun_config_backup_${Date.now()}.json"`,
-      'Access-Control-Allow-Origin': '*'
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer'
     });
     res.end(JSON.stringify(exportData, null, 2));
     return;
@@ -6526,9 +6929,18 @@ function rewardNeedsDesktop(prodId, prodType) {
     return;
   }
 
-  // 21. 重启保活守护
+  // 21. 重启保活守护（严格要求管理员权限）
   if (req.method === 'POST' && pathname === '/api/keeper/restart') {
-    appendLog('Keeper', '收到重启指令，正在重置所有保活周期...', 'warning');
+    const session = getSessionFromReq(req);
+    if (!session) {
+      jsonResponse(res, { error: '未授权：请登录后再操作' }, 401);
+      return;
+    }
+    if (session.role !== 'admin') {
+      jsonResponse(res, { error: '权限不足：仅管理员可重启全局保活守护' }, 403);
+      return;
+    }
+    appendLog('Keeper', `管理员 [${session.username}] 发起重启指令，正在重置所有保活周期...`, 'warning');
     for (const [id, client] of clientInstances.entries()) {
       client.stopKeepAliveWorker();
     }
@@ -6538,6 +6950,15 @@ function rewardNeedsDesktop(prodId, prodType) {
   }
 
   jsonResponse(res, { error: 'Not Found' }, 404);
+  } catch (err) {
+    const status = err && err.statusCode === 413 ? 413 : 500;
+    console.error('[HTTP] 请求处理异常:', err?.message || err);
+    if (!res.headersSent) {
+      jsonResponse(res, { error: status === 413 ? '请求体超出大小限制' : '服务器内部处理异常' }, status);
+    } else {
+      try { res.end(); } catch (e) {}
+    }
+  }
 });
 
 if (require.main === module) {
@@ -6577,5 +6998,13 @@ module.exports = {
   TASK_CN_NAME,
   ECLOUD_KEEPALIVE_TASKS,
   buildEcloudDefaultFeatures,
-  inferLogPlatform
+  inferLogPlatform,
+  // 安全核心导出：供行为测试直接验证 SSRF / 脱敏 / 租户日志隔离 / HTML 转义
+  isPrivateIpOrHost,
+  isValidWebhookTarget,
+  assertSafePublicUrl,
+  sanitizeAccountForApi,
+  canUserSeeLog,
+  escapeHtmlServer,
+  safeJsonForScript
 };

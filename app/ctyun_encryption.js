@@ -6,6 +6,9 @@ class CtYunEncryption {
   }
 
   execute(data) {
+    if (!Buffer.isBuffer(data) || data.length < 182) {
+      throw new Error(`Invalid REDQ challenge buffer length: ${Buffer.isBuffer(data) ? data.length : typeof data}`);
+    }
     const inbound = data.subarray(16);
     // 提取 N (129 字节，从 32 开始)
     const nBuf = inbound.subarray(32, 32 + 129);
@@ -15,6 +18,9 @@ class CtYunEncryption {
 
     const nHex = nBuf.toString('hex');
     const n = BigInt('0x' + nHex);
+    if (n <= 0n || e < 3) {
+      throw new Error('Invalid RSA public key parameters in REDQ challenge');
+    }
 
     // RSA-OAEP 填充与加密
     const encrypted = this.oaepEncrypt(128, '', n, BigInt(e));
@@ -61,6 +67,9 @@ class CtYunEncryption {
     if (hex.length % 2 !== 0) hex = '0' + hex;
     const resultBytes = Buffer.from(hex, 'hex');
 
+    if (resultBytes.length > keyLen) {
+      throw new Error(`RSA ciphertext length (${resultBytes.length}) exceeds keyLen (${keyLen})`);
+    }
     if (resultBytes.length === keyLen) return resultBytes;
     const finalBuf = Buffer.alloc(keyLen);
     resultBytes.copy(finalBuf, keyLen - resultBytes.length);

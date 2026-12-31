@@ -43,17 +43,26 @@ document.addEventListener("DOMContentLoaded", () => {
   renderedLogLines.clear();
   const logBox = document.getElementById("log-content");
   if (logBox) logBox.innerHTML = "";
-  checkCurrentUser();
-  loadStatus();
-  loadAccounts();
-  // 5 秒自动轮询一次官方真实任务进度与保活心跳
-  setInterval(() => {
-    loadAccounts(true);
+  checkCurrentUser().then(() => {
     loadStatus();
+    loadAccounts();
+  });
+  // 5 秒自动轮询一次官方真实任务进度与保活心跳（仅已登录且无在途请求时轮询）
+  let pollingInFlight = false;
+  setInterval(async () => {
+    if (!currentUser || pollingInFlight) return;
+    pollingInFlight = true;
+    try {
+      await loadAccounts(true);
+      await loadStatus();
+    } finally {
+      pollingInFlight = false;
+    }
   }, 5000);
 
   // 窗口重获焦点时（例如关闭云电脑弹窗回到控制台主页），立即秒级同步最新开关与机器状态
   window.addEventListener("focus", () => {
+    if (!currentUser) return;
     loadAccounts(true);
     loadStatus();
   });
@@ -239,7 +248,12 @@ function openModal(id) {
 }
 
 function closeModal(id) {
-  document.getElementById(id).classList.add("hidden");
+  const el = document.getElementById(id);
+  if (el) el.classList.add("hidden");
+  if (id === "account-modal" && qrPollingTimer) {
+    clearInterval(qrPollingTimer);
+    qrPollingTimer = null;
+  }
 }
 
 // 1. 加载系统统计
@@ -283,7 +297,7 @@ function openPointsDetailModal() {
             <span style="font-size:14px;">${isDone ? '✅' : '⏳'}</span>
             <span style="font-weight:600; color:#0f172a;">${escapeHtml(t.name)}</span>
             <span style="font-size:11px; font-weight:700; color:${isDone ? '#16a34a' : '#64748b'}; background:${isDone ? '#f0fdf4' : '#f1f5f9'}; padding:2px 8px; border-radius:9999px; border:1px solid ${isDone ? '#bbf7d0' : '#e2e8f0'};">
-              ${isDone ? `+${t.points} 积分` : `进行中 (${t.progress || '0/1'})`}
+              ${isDone ? `+${escapeHtml(String(t.points || 0))} 积分` : `进行中 (${escapeHtml(String(t.progress || '0/1'))})`}
             </span>
           </div>
           <div style="display:flex; align-items:center; gap:6px; font-size:12px;">
@@ -299,7 +313,7 @@ function openPointsDetailModal() {
     item.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--border);">
         <span style="font-size:14px; font-weight:700; color:#0f172a;">🖥️ ${escapeHtml(acc.accountName)}</span>
-        <span style="font-size:13px; color:#16a34a; font-weight:700;">今日获得: +${acc.todayPoints}分 (总积分: ${acc.totalPoints})</span>
+        <span style="font-size:13px; color:#16a34a; font-weight:700;">今日获得: +${escapeHtml(String(acc.todayPoints || 0))}分 (总积分: ${escapeHtml(String(acc.totalPoints || 0))})</span>
       </div>
       <div style="display:flex; flex-direction:column; gap:2px;">
         ${taskRows}
@@ -316,7 +330,7 @@ async function loadAccounts(isSilent = false) {
   try {
     const res = await authFetch("/api/accounts");
     accounts = await res.json();
-    renderAccounts();
+    renderAccounts(isSilent);
     if (!isSilent) loadStatus();
   } catch (e) {
     if (!isSilent) showToast("加载账号列表失败: " + e.message, "error");
@@ -470,9 +484,9 @@ function buildOfficialTasksHtml(m) {
       return `
         <div style="background: #ffffff; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
           <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 5px; gap: 6px;">
-            <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🎯 <b style="color:#0f172a;">${t.name}</b> <span style="color:#2563eb; font-weight:600;">(+${t.points}分)</span></span>
+            <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🎯 <b style="color:#0f172a;">${escapeHtml(t.name)}</b> <span style="color:#2563eb; font-weight:600;">(+${escapeHtml(String(t.points || 0))}分)</span></span>
             <span style="color: ${isDone ? '#16a34a' : '#d97706'}; font-weight: 700; flex-shrink: 0; font-size: 11px;">
-              ${isDone ? '✅ 已达成' : '⏳ ' + progressText}
+              ${isDone ? '✅ 已达成' : '⏳ ' + escapeHtml(progressText)}
             </span>
           </div>
           <div style="background: #e2e8f0; height: 5px; border-radius: 4px; overflow: hidden;">
@@ -513,7 +527,7 @@ function buildIntervalOverviewText(acc) {
     const parts = items.map(it => {
       const sec = parseInt(it.keepaliveInterval) || defaultIntervalSec;
       const rawName = String(it.vmName || it.machineName || it.desktopName || '主机');
-      const shortName = rawName.slice(0, 4);
+      const shortName = escapeHtml(rawName.slice(0, 4));
       return `${shortName} ${useMinutes ? Math.round(sec / 60) + '分' : sec + 's'}`;
     });
     return `多机独立 (${parts.join(' · ')})`;
@@ -877,8 +891,8 @@ function buildAccountCardElement(acc, slotIndex) {
                   </div>
                   <div class="vm-device-footer">
                     <div class="pill-btn-group">
-                      <button type="button" class="pill-toggle-btn ${keepClass}" id="pill-keep-${acc.id}-${escapeHtml(iid)}" onclick="toggleVmFeature('${acc.id}', '${escapeHtml(iid)}', 'keepaliveEnabled', ${!isKeepaliveOn})" title="单台云电脑独立保活开关">⚡保活: ${keepText}</button>
-                      <select class="pill-select" id="pill-interval-${acc.id}-${escapeHtml(iid)}" onchange="changeVmInterval('${acc.id}', '${escapeHtml(iid)}', this.value)" title="单台云电脑独立保活周期设置">
+                      <button type="button" class="pill-toggle-btn ${keepClass}" id="pill-keep-${acc.id}-${escapeHtml(iid)}" onclick="toggleVmFeature('${acc.id}', '${escapeJsAttr(iid)}', 'keepaliveEnabled', ${!isKeepaliveOn})" title="单台云电脑独立保活开关">⚡保活: ${keepText}</button>
+                      <select class="pill-select" id="pill-interval-${acc.id}-${escapeHtml(iid)}" onchange="changeVmInterval('${acc.id}', '${escapeJsAttr(iid)}', this.value)" title="单台云电脑独立保活周期设置">
                         <option value="" ${!d.keepaliveInterval ? 'selected' : ''}>⏱️继承默认</option>
                         <option value="300" ${d.keepaliveInterval == 300 ? 'selected' : ''}>⏱️5分钟</option>
                         <option value="600" ${d.keepaliveInterval == 600 ? 'selected' : ''}>⏱️10分钟</option>
@@ -887,11 +901,11 @@ function buildAccountCardElement(acc, slotIndex) {
                       </select>
                       <!-- 【2026-09-28】单机自动开机守护开关：与账号级 features.autoBoot 构成双重把关
                            （沿用移动爱家设计；被平台强制关机后由守护自动拉起）。 -->
-                      <button type="button" class="pill-toggle-btn ${d.autoBootEnabled !== false ? 'pill-on-keepalive' : 'pill-off-keepalive'}" id="pill-autoboot-${acc.id}-${escapeHtml(iid)}" onclick="toggleVmFeature('${acc.id}', '${escapeHtml(iid)}', 'autoBootEnabled', ${d.autoBootEnabled === false})" title="单台云电脑独立自动开机守护（需账号级「🛡️ 自动开机守护」同时开启；被平台强制关机后自动拉起，同机 10 分钟冷却）">🛡️守护: ${d.autoBootEnabled !== false ? '开' : '关'}</button>
+                      <button type="button" class="pill-toggle-btn ${d.autoBootEnabled !== false ? 'pill-on-keepalive' : 'pill-off-keepalive'}" id="pill-autoboot-${acc.id}-${escapeHtml(iid)}" onclick="toggleVmFeature('${acc.id}', '${escapeJsAttr(iid)}', 'autoBootEnabled', ${d.autoBootEnabled === false})" title="单台云电脑独立自动开机守护（需账号级「🛡️ 自动开机守护」同时开启；被平台强制关机后自动拉起，同机 10 分钟冷却）">🛡️守护: ${d.autoBootEnabled !== false ? '开' : '关'}</button>
                       <!-- 【2026-09-28】开机按钮接入：真实的平台 operate=available 通道（真机验证可受理）。
                            常驻可点（能力可见）；平台认为机器在运行时点击会得到平台原话的如实拒绝
                            （"当前状态为已开机，不允许进行如下操作:开机"），不会产生任何副作用。 -->
-                      <button type="button" class="pill-toggle-btn pill-action-boot" id="pill-boot-${acc.id}-${escapeHtml(iid)}" onclick="bootEcloudDesktop('${acc.id}', '${escapeHtml(iid)}', '${escapeHtml(d.machineName || '')}')" title="${escapeHtml((view && view.powerOnHint) ? `平台开机操作提示：${view.powerOnHint}` : '通过平台官方 operate 通道开机（真机验证可受理；受理后约数十秒进入运行中）')}">🖥️ 开机</button>
+                      <button type="button" class="pill-toggle-btn pill-action-boot" id="pill-boot-${acc.id}-${escapeHtml(iid)}" onclick="bootEcloudDesktop('${acc.id}', '${escapeJsAttr(iid)}', '${escapeJsAttr(d.machineName || '')}')" title="${escapeHtml((view && view.powerOnHint) ? `平台开机操作提示：${view.powerOnHint}` : '通过平台官方 operate 通道开机（真机验证可受理；受理后约数十秒进入运行中）')}">🖥️ 开机</button>
                     </div>
                   </div>
                 </div>
@@ -911,7 +925,7 @@ function buildAccountCardElement(acc, slotIndex) {
     card.innerHTML = `
       <div class="card-top">
         <div class="account-main-info">
-          <div class="account-avatar" id="acc-avatar-${acc.id}">${(displayName)[0].toUpperCase()}</div>
+          <div class="account-avatar" id="acc-avatar-${acc.id}">${escapeHtml((displayName)[0].toUpperCase())}</div>
           <div class="account-name-block">
             <div class="account-name-row">
               <span class="account-name-text ${isEditingThis ? 'hidden' : ''}" id="acc-name-text-${acc.id}" onclick="startInlineEditName('${acc.id}')" title="点击直接修改账号备注">
@@ -1095,7 +1109,7 @@ function buildAccountCardElement(acc, slotIndex) {
               const memClean = vm.memory ? String(vm.memory).replace(/[Gg]+$/g, '') : '';
               const specSuffix = (cpuClean && memClean) ? ` · ${cpuClean}核/${memClean}G` : (cpuClean ? ` · ${cpuClean}核` : (memClean ? ` · ${memClean}G` : ''));
               const isKeepaliveOn = vm.keepaliveEnabled !== false;
-              const usid = String(vm.userServiceId || '');
+              const usid = String(vm.userServiceId || '').replace(/[^A-Za-z0-9_.-]/g, '');
 
               let keepClass = isKeepaliveOn ? 'pill-on-keepalive' : 'pill-off-keepalive';
               let keepText = isKeepaliveOn ? '开' : '关';
@@ -1105,24 +1119,24 @@ function buildAccountCardElement(acc, slotIndex) {
               }
 
               return `
-                <div class="vm-device-item" id="vm-item-${acc.id}-${usid}">
+                <div class="vm-device-item" id="vm-item-${acc.id}-${escapeHtml(usid)}">
                   <div class="vm-device-header">
                     <div style="display: flex; flex-direction: column; min-width: 0; flex: 1;">
                       <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap;">
                         <span style="color: #0f172a; font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">${escapeHtml(vm.vmName || '移动云电脑')}</span>
                         ${vm.vendorName ? `<span class="badge" style="background:#f0fdf4;color:#166534;border:1px solid #bbf7d0;font-size:9.5px;padding:0 5px;line-height:1.3;">${escapeHtml(vm.vendorName)}</span>` : ''}
                       </div>
-                      <span style="font-size: 11px; color: #64748b;">USID: ${usid}${specSuffix}</span>
+                      <span style="font-size: 11px; color: #64748b;">USID: ${escapeHtml(usid)}${escapeHtml(specSuffix)}</span>
                     </div>
                     <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
                       <span class="badge ${isRunning ? 'badge-online' : 'badge-offline'}">${isRunning ? '运行中' : '已关机'}</span>
-                      <span style="font-size: 11.5px; font-weight: 600; color: ${vm.durationMode === 'limited' ? '#b45309' : '#059669'};">${vm.remainText || '♾️ 永久'}</span>
+                      <span style="font-size: 11.5px; font-weight: 600; color: ${vm.durationMode === 'limited' ? '#b45309' : '#059669'};">${escapeHtml(vm.remainText || '♾️ 永久')}</span>
                     </div>
                   </div>
                   <div class="vm-device-footer">
                     <div class="pill-btn-group">
-                      <button type="button" class="pill-toggle-btn ${keepClass}" id="pill-keep-${acc.id}-${usid}" onclick="toggleVmFeature('${acc.id}', '${usid}', 'keepaliveEnabled', ${!isKeepaliveOn})" title="单台云电脑独立保活开关">⚡保活: ${keepText}</button>
-                      <select class="pill-select" id="pill-interval-${acc.id}-${usid}" onchange="changeVmInterval('${acc.id}', '${usid}', this.value)" title="单台云电脑独立保活周期设置">
+                      <button type="button" class="pill-toggle-btn ${keepClass}" id="pill-keep-${acc.id}-${escapeHtml(usid)}" onclick="toggleVmFeature('${acc.id}', '${escapeJsAttr(usid)}', 'keepaliveEnabled', ${!isKeepaliveOn})" title="单台云电脑独立保活开关">⚡保活: ${keepText}</button>
+                      <select class="pill-select" id="pill-interval-${acc.id}-${escapeHtml(usid)}" onchange="changeVmInterval('${acc.id}', '${escapeJsAttr(usid)}', this.value)" title="单台云电脑独立保活周期设置">
                         <option value="" ${!vm.keepaliveInterval ? 'selected' : ''}>⏱️继承默认</option>
                         <option value="300" ${vm.keepaliveInterval == 300 ? 'selected' : ''}>⏱️5分钟</option>
                         <option value="600" ${vm.keepaliveInterval == 600 ? 'selected' : ''}>⏱️10分钟</option>
@@ -1134,7 +1148,7 @@ function buildAccountCardElement(acc, slotIndex) {
                       <!-- 【2026-09-26 恢复】SCG（深信服）底座开机已真机打通（CEM 通道：getConnectInfo 触发开机
                            + readyStatus 轮询，见 app/ydpc/scg_keepalive.js 的 cemBootVm），守护/开机控件恢复渲染。 -->
                       <button type="button" class="pill-toggle-btn ${(vm.autoBootEnabled !== undefined ? vm.autoBootEnabled !== false : _isScgVm(vm)) ? 'pill-on-keepalive' : 'pill-off-keepalive'}" id="pill-autoboot-${acc.id}-${usid}" onclick="toggleVmFeature('${acc.id}', '${usid}', 'autoBootEnabled', ${!(vm.autoBootEnabled !== undefined ? vm.autoBootEnabled !== false : _isScgVm(vm))})" title="单台云电脑独立自动开机守护（需账号级开关同时开启；SCG 机默认开、走 CEM 通道，ZTE 机默认关、走 CAG 通道）">🛡️守护: ${(vm.autoBootEnabled !== undefined ? vm.autoBootEnabled !== false : _isScgVm(vm)) ? '开' : '关'}</button>
-                      ${!isRunning ? `<button type="button" class="pill-toggle-btn pill-action-boot" id="pill-boot-${acc.id}-${usid}" onclick="bootYdpcVm('${acc.id}', '${usid}', '${escapeHtml(vm.vmName || '')}')" title="${_isScgVm(vm) ? '通过 CEM 官方通道拉起这台云电脑（深信服底座 · 已真机验证）' : '通过 CAG 官方通道拉起这台云电脑'}">🖥️开机</button>` : ''}
+                      ${!isRunning ? `<button type="button" class="pill-toggle-btn pill-action-boot" id="pill-boot-${acc.id}-${usid}" onclick="bootYdpcVm('${acc.id}', '${usid}', '${escapeJsAttr(vm.vmName || '')}')" title="${_isScgVm(vm) ? '通过 CEM 官方通道拉起这台云电脑（深信服底座 · 已真机验证）' : '通过 CAG 官方通道拉起这台云电脑'}">🖥️开机</button>` : ''}
                     </div>
                   </div>
                 </div>
@@ -1152,7 +1166,7 @@ function buildAccountCardElement(acc, slotIndex) {
     card.innerHTML = `
       <div class="card-top">
         <div class="account-main-info">
-          <div class="account-avatar" id="acc-avatar-${acc.id}">${(displayName)[0].toUpperCase()}</div>
+          <div class="account-avatar" id="acc-avatar-${acc.id}">${escapeHtml((displayName)[0].toUpperCase())}</div>
           <div class="account-name-block">
             <div class="account-name-row">
               <span class="account-name-text ${isEditingThis ? 'hidden' : ''}" id="acc-name-text-${acc.id}" onclick="startInlineEditName('${acc.id}')" title="点击直接修改账号备注">
@@ -1363,7 +1377,7 @@ function buildAccountCardElement(acc, slotIndex) {
               }
 
               return `
-                <div class="vm-device-item" id="desktop-item-${acc.id}-${targetId}">
+                <div class="vm-device-item" id="desktop-item-${acc.id}-${escapeHtml(targetId)}">
                   <div class="vm-device-header">
                     <div style="display: flex; flex-direction: column; min-width: 0; flex: 1; overflow: hidden;">
                       <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap;">
@@ -1374,14 +1388,14 @@ function buildAccountCardElement(acc, slotIndex) {
                     </div>
                     <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap;">
                       <span class="badge ${isRunning ? 'badge-online' : 'badge-offline'}">${isRunning ? '运行中' : '已关机'}</span>
-                      <button class="btn btn-sm btn-primary" style="padding: 2px 7px; font-size: 11px; flex-shrink: 0; white-space: nowrap;" onclick="launchWebDesktop('${acc.id}', '${d.desktopId || d.objId}')">🚀 打开</button>
+                      <button class="btn btn-sm btn-primary" style="padding: 2px 7px; font-size: 11px; flex-shrink: 0; white-space: nowrap;" onclick="launchWebDesktop('${acc.id}', '${escapeJsAttr(d.desktopId || d.objId)}')">🚀 打开</button>
                     </div>
                   </div>
                   <div class="vm-device-footer">
                     <div class="pill-btn-group">
-                      <button type="button" class="pill-toggle-btn ${keepClass}" id="pill-keep-${acc.id}-${targetId}" onclick="toggleVmFeature('${acc.id}', '${targetId}', 'keepaliveEnabled', ${!isKeepaliveOn})" title="单台云电脑独立保活开关 (脉冲长连保活)">⚡保活: ${keepText}</button>
-                      <button type="button" class="pill-toggle-btn ${taskClass}" id="pill-task-${acc.id}-${targetId}" onclick="toggleVmFeature('${acc.id}', '${targetId}', 'taskEnabled', ${!isTaskOn})" title="单台云电脑独立任务开关 (控制打卡/AI对话/1小时挂机任务)">🎯任务: ${taskText}</button>
-                      <select class="pill-select" id="pill-interval-${acc.id}-${targetId}" onchange="changeVmInterval('${acc.id}', '${targetId}', this.value)" title="单台云电脑独立脉冲周期设置">
+                      <button type="button" class="pill-toggle-btn ${keepClass}" id="pill-keep-${acc.id}-${escapeHtml(targetId)}" onclick="toggleVmFeature('${acc.id}', '${escapeJsAttr(targetId)}', 'keepaliveEnabled', ${!isKeepaliveOn})" title="单台云电脑独立保活开关 (脉冲长连保活)">⚡保活: ${keepText}</button>
+                      <button type="button" class="pill-toggle-btn ${taskClass}" id="pill-task-${acc.id}-${escapeHtml(targetId)}" onclick="toggleVmFeature('${acc.id}', '${escapeJsAttr(targetId)}', 'taskEnabled', ${!isTaskOn})" title="单台云电脑独立任务开关 (控制打卡/AI对话/1小时挂机任务)">🎯任务: ${taskText}</button>
+                      <select class="pill-select" id="pill-interval-${acc.id}-${escapeHtml(targetId)}" onchange="changeVmInterval('${acc.id}', '${escapeJsAttr(targetId)}', this.value)" title="单台云电脑独立脉冲周期设置">
                         <option value="" ${!d.keepaliveInterval ? 'selected' : ''}>⏱️继承默认</option>
                         <option value="15" ${d.keepaliveInterval == 15 ? 'selected' : ''}>⏱️15s脉冲</option>
                         <option value="30" ${d.keepaliveInterval == 30 ? 'selected' : ''}>⏱️30s脉冲</option>
@@ -1391,7 +1405,7 @@ function buildAccountCardElement(acc, slotIndex) {
                       </select>
                     </div>
                     <div style="display: flex; gap: 4px; align-items: center;">
-                      ${!isRunning ? `<button type="button" class="pill-toggle-btn pill-action-boot" onclick="bootCtyunVm('${acc.id}', '${targetId}')" title="单独对此台天翼云电脑下发开机">🖥️ 开机</button>` : ''}
+                      ${!isRunning ? `<button type="button" class="pill-toggle-btn pill-action-boot" onclick="bootCtyunVm('${acc.id}', '${escapeJsAttr(targetId)}')" title="单独对此台天翼云电脑下发开机">🖥️ 开机</button>` : ''}
                     </div>
                   </div>
                 </div>
@@ -1409,7 +1423,7 @@ function buildAccountCardElement(acc, slotIndex) {
   card.innerHTML = `
     <div class="card-top">
       <div class="account-main-info">
-        <div class="account-avatar" id="acc-avatar-${acc.id}">${(displayName)[0].toUpperCase()}</div>
+        <div class="account-avatar" id="acc-avatar-${acc.id}">${escapeHtml((displayName)[0].toUpperCase())}</div>
         <div class="account-name-block">
           <div class="account-name-row">
             <span class="account-name-text ${isEditingThis ? 'hidden' : ''}" id="acc-name-text-${acc.id}" onclick="startInlineEditName('${acc.id}')" title="点击直接修改账号备注">
@@ -1511,8 +1525,8 @@ function buildAccountCardElement(acc, slotIndex) {
     <div class="card-actions">
       ${acc.sessionExpired ? `
         <button class="btn btn-danger btn-launch-full" onclick="editAccount('${acc.id}')" style="margin-bottom:6px;">
-          <span>${!acc.password ? '📱 重新扫码授权' : '🔑 重新验证登录'}</span>
-          <span class="btn-subtext">${!acc.password ? '手机 App 扫码一键恢复 ➔' : '输验证码恢复 ➔'}</span>
+          <span>${!(acc.hasPassword || acc.password) ? '📱 重新扫码授权' : '🔑 重新验证登录'}</span>
+          <span class="btn-subtext">${!(acc.hasPassword || acc.password) ? '手机 App 扫码一键恢复 ➔' : '输验证码恢复 ➔'}</span>
         </button>
       ` : ''}
       <div class="card-action-tools">
@@ -1646,6 +1660,7 @@ function updateAccountsInPlace(filteredAccounts) {
           }
           pKeep.className = `pill-toggle-btn ${keepClass}`;
           pKeep.innerText = `⚡保活: ${keepText}`;
+          pKeep.onclick = () => toggleVmFeature(acc.id, usid, 'keepaliveEnabled', !isKeepaliveOn);
         }
         const pInterval = document.getElementById(`pill-interval-${acc.id}-${usid}`);
         if (pInterval && document.activeElement !== pInterval) {
@@ -1660,6 +1675,7 @@ function updateAccountsInPlace(filteredAccounts) {
           const on = vm.autoBootEnabled !== undefined ? vm.autoBootEnabled !== false : vmIsScg;
           pAutoBoot.className = `pill-toggle-btn ${on ? 'pill-on-keepalive' : 'pill-off-keepalive'}`;
           pAutoBoot.innerText = `🛡️守护: ${on ? '开' : '关'}`;
+          pAutoBoot.onclick = () => toggleVmFeature(acc.id, usid, 'autoBootEnabled', !on);
         }
         // 【2026-09-23 新增】同步"运行中则隐藏 🖥️开机 按钮"（整卡片重绘会处理新增，这里只处理隐藏）
         const statusStr = String(vm.vmStatus || vm.vmStatusShow || '');
@@ -1703,6 +1719,14 @@ function updateAccountsInPlace(filteredAccounts) {
           }
           pKeep.className = `pill-toggle-btn ${keepClass}`;
           pKeep.innerText = `⚡保活: ${keepText}`;
+          pKeep.onclick = () => toggleVmFeature(acc.id, iid, 'keepaliveEnabled', !isKeepaliveOn);
+        }
+        const pAutoBootEc = document.getElementById(`pill-autoboot-${acc.id}-${iid}`);
+        if (pAutoBootEc) {
+          const on = d.autoBootEnabled !== false;
+          pAutoBootEc.className = `pill-toggle-btn ${on ? 'pill-on-keepalive' : 'pill-off-keepalive'}`;
+          pAutoBootEc.innerText = `🛡️守护: ${on ? '开' : '关'}`;
+          pAutoBootEc.onclick = () => toggleVmFeature(acc.id, iid, 'autoBootEnabled', !on);
         }
         const pInterval = document.getElementById(`pill-interval-${acc.id}-${iid}`);
         if (pInterval && document.activeElement !== pInterval) {
@@ -1743,6 +1767,7 @@ function updateAccountsInPlace(filteredAccounts) {
           }
           pKeep.className = `pill-toggle-btn ${keepClass}`;
           pKeep.innerText = `⚡保活: ${keepText}`;
+          pKeep.onclick = () => toggleVmFeature(acc.id, targetId, 'keepaliveEnabled', !isKeepaliveOn);
         }
         const pTask = document.getElementById(`pill-task-${acc.id}-${targetId}`);
         if (pTask) {
@@ -1754,6 +1779,7 @@ function updateAccountsInPlace(filteredAccounts) {
           }
           pTask.className = `pill-toggle-btn ${taskClass}`;
           pTask.innerText = `🎯任务: ${taskText}`;
+          pTask.onclick = () => toggleVmFeature(acc.id, targetId, 'taskEnabled', !isTaskOn);
         }
         const pInterval = document.getElementById(`pill-interval-${acc.id}-${targetId}`);
         if (pInterval && document.activeElement !== pInterval) {
@@ -2540,13 +2566,13 @@ async function saveYdpcAccount() {
   const verificationCode = document.getElementById("ydpc-captcha-code") ? document.getElementById("ydpc-captcha-code").value.trim() : "";
   const randomCode = document.getElementById("ydpc-random-code") ? document.getElementById("ydpc-random-code").value.trim() : "";
 
-  if (!user || !password) {
+  if (!user || (!accId && !password)) {
     showToast("请输入移动爱家手机号和密码", "error");
     return;
   }
 
   if (accId) {
-    // 编辑修改模式
+    // 编辑修改模式：保留原有 autoBoot 语义（纯 ZTE 的 undefined 不得被误转为 true）
     showToast("正在保存移动爱家账号修改并重新同步...", "info");
     try {
       const existingAcc = accounts.find(a => a.id === accId) || {};
@@ -2554,21 +2580,23 @@ async function saveYdpcAccount() {
         controlPlaneKeepalive: existingAcc.features?.controlPlaneKeepalive !== false,
         mqttKeepAlive: existingAcc.features?.mqttKeepAlive !== false,
         dataPlaneKeepalive: existingAcc.features?.dataPlaneKeepalive !== false,
-        autoBoot: existingAcc.features?.autoBoot !== false,
+        ...(existingAcc.features?.autoBoot !== undefined ? { autoBoot: existingAcc.features.autoBoot } : {}),
         keepAlive: existingAcc.features?.keepAlive !== false
       };
+
+      const bodyPayload = {
+        name: name || user,
+        user,
+        accountType,
+        keepaliveInterval,
+        features
+      };
+      if (password) bodyPayload.password = password;
 
       const res = await authFetch(`/api/accounts/${accId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name || user,
-          user,
-          password,
-          accountType,
-          keepaliveInterval,
-          features
-        })
+        body: JSON.stringify(bodyPayload)
       });
       const data = await res.json();
       if (res.ok) {
@@ -2703,7 +2731,7 @@ async function saveEcloudAccount() {
     return submitEcloudSmsCode();
   }
 
-  if (!user || !password) {
+  if (!user || (!accId && !password)) {
     showToast("请输入移动公众账号与密码", "error");
     return;
   }
@@ -2712,10 +2740,12 @@ async function saveEcloudAccount() {
     // 编辑模式：只改账号信息与默认周期，分层开关由卡片上的开关单独维护
     showToast("正在保存移动公众账号修改并重新同步桌面...", "info");
     try {
+      const bodyPayload = { name: name || user, user, keepaliveInterval };
+      if (password) bodyPayload.password = password;
       const res = await authFetch(`/api/accounts/${accId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name || user, user, password, keepaliveInterval })
+        body: JSON.stringify(bodyPayload)
       });
       const data = await res.json();
       if (res.ok) {
@@ -2886,7 +2916,10 @@ function editAccount(accId) {
     const ecIntEl = document.getElementById("ecloud-interval");
     if (ecNameEl) ecNameEl.value = acc.name || "";
     if (ecUserEl) ecUserEl.value = acc.user || "";
-    if (ecPwdEl) ecPwdEl.value = acc.password || "";
+    if (ecPwdEl) {
+      ecPwdEl.value = "";
+      ecPwdEl.placeholder = (acc.hasPassword || acc.password) ? "已保存密码（留空则保持不变）" : "请输入移动公众密码";
+    }
     if (ecIntEl) {
       const want = String(acc.keepaliveInterval || 300);
       const exists = Array.prototype.some.call(ecIntEl.options, o => o.value === want);
@@ -2911,14 +2944,17 @@ function editAccount(accId) {
 
     if (nameEl) nameEl.value = acc.name || "";
     if (userEl) userEl.value = acc.user || "";
-    if (pwdEl) pwdEl.value = acc.password || "";
+    if (pwdEl) {
+      pwdEl.value = "";
+      pwdEl.placeholder = (acc.hasPassword || acc.password) ? "已保存密码（留空则保持不变）" : "请输入密码";
+    }
     if (typeEl) typeEl.value = acc.accountType || "main";
     if (intEl) intEl.value = String(acc.keepaliveInterval || 600);
 
     openModal("account-modal");
     switchAddAccountPlatform('ydpc');
   } else {
-    const isQrAccount = !acc.password;
+    const isQrAccount = !(acc.hasPassword || acc.password);
     if (isQrAccount) {
       document.getElementById("modal-account-title").innerText = acc.sessionExpired 
         ? `📱 重新扫码授权天翼云账号 [${acc.name || acc.user}]` 
@@ -2936,7 +2972,9 @@ function editAccount(accId) {
         : `编辑天翼云账号 [${acc.name || acc.user}]`;
       document.getElementById("acc-name").value = acc.name || "";
       document.getElementById("acc-user").value = acc.user || "";
-      document.getElementById("acc-password").value = acc.password || "";
+      const ctPwdEl = document.getElementById("acc-password");
+      ctPwdEl.value = "";
+      ctPwdEl.placeholder = "已保存密码（留空则保持不变）";
       document.getElementById("acc-captcha-code").value = "";
       document.getElementById("acc-device-code").value = acc.deviceCode || "";
       const tabContainer = document.getElementById("acc-login-tabs");
@@ -3120,7 +3158,7 @@ async function saveAccount() {
   const challengeId = document.getElementById("acc-challenge-id").value.trim();
   const challengeCode = document.getElementById("acc-challenge-code").value.trim();
 
-  if (!user || !password) {
+  if (!user || (!accId && !password)) {
     showToast("手机号/账号与密码不能为空", "error");
     return;
   }
@@ -3139,12 +3177,12 @@ async function saveAccount() {
   const payload = {
     name: name || user,
     user,
-    password,
     deviceCode,
     captchaCode,
     challengeId,
     challengeCode
   };
+  if (password) payload.password = password;
 
   try {
     let res;
@@ -3750,7 +3788,7 @@ function onPowerDesktopChange() {
   if (selectedOpt && selectedOpt.dataset.status) {
     const st = selectedOpt.dataset.status;
     const isRunning = st.includes('运行');
-    statusEl.innerHTML = `<span style="color: ${isRunning ? '#16a34a' : '#d97706'}; font-weight:700;">${isRunning ? '🟢 ' : '⚪ '}${st}</span>`;
+    statusEl.innerHTML = `<span style="color: ${isRunning ? '#16a34a' : '#d97706'}; font-weight:700;">${isRunning ? '🟢 ' : '⚪ '}${escapeHtml(st)}</span>`;
   } else {
     statusEl.innerHTML = `<span style="color: #64748b;">就绪</span>`;
   }
@@ -4288,7 +4326,7 @@ function logLineInnerHtml(item) {
   const repeatBadge = (item.repeatCount && item.repeatCount > 1)
     ? `<span class="badge-repeat">x${item.repeatCount}</span>`
     : '';
-  return `<span class="log-time">[${item.timestamp}]</span><span class="log-source">[${item.source}]</span><span class="log-text">${escapeHtml(item.message)}</span>${repeatBadge}`;
+  return `<span class="log-time">[${escapeHtml(item.timestamp)}]</span><span class="log-source">[${escapeHtml(item.source)}]</span><span class="log-text">${escapeHtml(item.message)}</span>${repeatBadge}`;
 }
 
 function createLogLineElement(item) {
@@ -4370,6 +4408,7 @@ function renderFilteredLogs() {
   if (autoScroll) logBox.scrollTop = logBox.scrollHeight;
 }
 
+let eventSourceToken = null;
 async function initLogStream() {
   const statusSpan = document.getElementById("log-status");
 
@@ -4377,6 +4416,12 @@ async function initLogStream() {
   if (!currentAuthToken) {
     statusSpan.innerText = "未登录";
     statusSpan.className = "badge badge-offline";
+    if (eventSource) { eventSource.close(); eventSource = null; eventSourceToken = null; }
+    return;
+  }
+
+  // 若 SSE 连接已对当前会话处于打开/连接态，避免每次 CRUD 都断开重连重放历史
+  if (eventSource && eventSourceToken === currentAuthToken && eventSource.readyState !== EventSource.CLOSED) {
     return;
   }
 
@@ -4384,9 +4429,10 @@ async function initLogStream() {
     eventSource.close();
     eventSource = null;
   }
+  eventSourceToken = currentAuthToken;
 
-  // 仅通过单一的 SSE 流实时推送与初始化历史日志，彻底消除“历史请求+初始流”造成的二次重复！
-  const sseUrl = `/api/logs/stream?token=${encodeURIComponent(currentAuthToken)}`;
+  // 优先走同源 HttpOnly Cookie 鉴权（不把 30 天 Token 暴露在 URL 与反代日志中）
+  const sseUrl = `/api/logs/stream`;
   eventSource = new EventSource(sseUrl);
 
   eventSource.onopen = () => {
@@ -4468,8 +4514,28 @@ function copyToClipboard(text) {
 }
 
 function escapeHtml(str) {
-  if (!str) return "";
-  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escapeJsAttr(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 /**
@@ -4575,10 +4641,10 @@ function handleFileSelected(input) {
 // ==========================================
 // 多用户系统与管理员配额控制
 // ==========================================
-function openAuthModal() {
+function openAuthModal(mode = "login") {
   document.getElementById("auth-username").value = "";
   document.getElementById("auth-password").value = "";
-  switchAuthMode("login");
+  switchAuthMode(mode === "register" ? "register" : "login");
   openModal("auth-modal");
   setTimeout(() => {
     const input = document.getElementById("auth-username");
@@ -4733,16 +4799,30 @@ async function openAdminUsersModal() {
           </div>
         </td>
         <td style="padding: 10px 8px; white-space: nowrap; text-align: right;">
-          <div style="display: flex; gap: 4px; justify-content: flex-end;">
-            <button class="btn btn-sm" onclick="openAdminSetPwdModal('${u.id}', '${u.username}')" style="white-space: nowrap; padding: 4px 8px;">修改密码</button>
-            ${!isAdmin ? `<button class="btn btn-sm btn-danger" onclick="deleteUserAccount('${u.id}', '${u.username}')" style="white-space: nowrap; padding: 4px 8px;">删除</button>` : ''}
-          </div>
+          <div class="admin-user-actions" style="display: flex; gap: 4px; justify-content: flex-end;"></div>
         </td>
       `;
+      const actionWrap = tr.querySelector(".admin-user-actions");
+      if (actionWrap) {
+        const pwdBtn = document.createElement("button");
+        pwdBtn.className = "btn btn-sm";
+        pwdBtn.style.cssText = "white-space: nowrap; padding: 4px 8px;";
+        pwdBtn.textContent = "修改密码";
+        pwdBtn.addEventListener("click", () => openAdminSetPwdModal(u.id, u.username));
+        actionWrap.appendChild(pwdBtn);
+        if (!isAdmin) {
+          const delBtn = document.createElement("button");
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.style.cssText = "white-space: nowrap; padding: 4px 8px;";
+          delBtn.textContent = "删除";
+          delBtn.addEventListener("click", () => deleteUserAccount(u.id, u.username));
+          actionWrap.appendChild(delBtn);
+        }
+      }
       tbody.appendChild(tr);
     });
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--danger); padding:12px;">加载异常: ${e.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--danger); padding:12px;">加载异常: ${escapeHtml(e.message)}</td></tr>`;
   }
 }
 

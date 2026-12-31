@@ -1,7 +1,9 @@
 :root {
   /* 现代顶级 SaaS / Linear & Vercel Pro 级质感调色板 */
   --bg-primary: #f8fafc;
+  --bg-secondary: #f1f5f9;
   --bg-surface: #ffffff;
+  --bg-card: #ffffff;
   --bg-muted: #f1f5f9;
   --bg-subtle: #f8fafc;
   --bg-hover: #e2e8f0;
