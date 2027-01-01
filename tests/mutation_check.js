@@ -1123,8 +1123,8 @@ const MUTATIONS = [
     id: 'M107',
     name: '续期日志误导：quiet 失效，主动续期又落"重登成功"（无 401 却像在救火）',
     file: 'app/ecloud_engine/sidecar.py',
-    from: 'if not params.get("quiet"):',
-    to: 'if True:  # mutation：quiet 失效',
+    from: /if not params\.get\("quiet"\):(\r?\n\s+_emit_log\("info", "重登成功，token 已刷新"\))/,
+    to: 'if True:  # mutation：quiet 失效$1',
     replaceAll: false,
   },
   {

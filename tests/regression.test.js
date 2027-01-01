@@ -1922,7 +1922,7 @@ test('静态：accessToken 主动续期（平台 TTL≈30 分钟，提前 25 分
   // ⑥ 主动续期走 quiet：抑制侧车的"重登成功"文案（没有 401 却出现"重登"会误导排查）
   assert.ok(/quiet: true/.test(ecloud), '主动续期必须带 quiet:true');
   assert.ok(
-    /if not params\.get\("quiet"\):/.test(sidecarDs) && /重登成功，token 已刷新/.test(sidecarDs),
+    /if not params\.get\("quiet"\):\s+_emit_log\("info", "重登成功，token 已刷新"\)/.test(sidecarDs),
     '侧车必须支持 quiet 参数（quiet 时抑制"重登成功"日志；被动路径文案不变）'
   );
 });
@@ -2219,6 +2219,10 @@ test('scheduler 必须把 ecloud 与"天翼云任务链"隔离，且保活开关
   assert.ok(
     refs >= 5,
     `scheduler 必须在每一处能力隔离点都排除 ecloud（达成度/补跑/挂机/兑换/独立分支），实际仅 ${refs} 处`
+  );
+  assert.ok(
+    /if \(acc\.platform === 'ecloud'\) continue;/.test(sc),
+    '【达成度巡检】必须显式跳过 ecloud（移动公众无官方任务达成度可言）'
   );
   assert.ok(
     /taskGate\(acc, 'cloudHang'\) && acc\.platform !== 'ydpc' && acc\.platform !== 'ecloud'/.test(sc),
